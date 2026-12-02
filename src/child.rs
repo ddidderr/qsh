@@ -323,7 +323,7 @@ pub(crate) fn spawn_prepared(
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _guard = pty::spawn_lock()?;
         cmd.spawn()
-            .map_err(|error| spawn_error(error, program.as_deref(), &shell, &home))?
+            .map_err(|error| spawn_error(error, program.as_deref(), &shell))?
     };
     drop(status_write);
     let io = if let Some(master) = master {
@@ -340,7 +340,6 @@ pub(crate) fn spawn_prepared(
         status: status_read,
         program,
         shell,
-        home,
     };
     Ok((Spawned { child, io }, exec))
 }
@@ -352,7 +351,6 @@ pub(crate) struct PendingExec {
     status: OwnedFd,
     program: Option<String>,
     shell: PathBuf,
-    home: PathBuf,
 }
 
 impl PendingExec {
@@ -365,12 +363,7 @@ impl PendingExec {
         match read_exec_status(self.status)? {
             None => Ok(()),
             // The child has exited; tokio reaps it once its handle is dropped.
-            Some(error) => Err(spawn_error(
-                error,
-                self.program.as_deref(),
-                &self.shell,
-                &self.home,
-            )),
+            Some(error) => Err(spawn_error(error, self.program.as_deref(), &self.shell)),
         }
     }
 }
@@ -746,51 +739,26 @@ fn join_new_session_keyring() -> std::io::Result<()> {
 
 /// exec found no file to run: the program itself, or the interpreter or loader
 /// it names. A shell reports 127 for both.
+///
+/// The server does not look which of the two it was. It would look as the
+/// daemon, at a path the client chose, and so tell the client whether a file
+/// exists that the session's account may not see.
 #[derive(Debug)]
-pub struct ProgramNotFound {
-    /// The program exists, so what is missing is what it needs to run.
-    exists: bool,
-}
+pub struct ProgramNotFound;
 
 impl std::fmt::Display for ProgramNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The wording bash uses for each case.
-        f.write_str(if self.exists {
-            "cannot execute: required file not found"
-        } else {
-            "command not found"
-        })
+        f.write_str("command not found (or the interpreter or loader it names)")
     }
 }
 
-fn spawn_error(
-    error: std::io::Error,
-    program: Option<&str>,
-    shell: &Path,
-    home: &Path,
-) -> anyhow::Error {
+fn spawn_error(error: std::io::Error, program: Option<&str>, shell: &Path) -> anyhow::Error {
     let not_found = error.kind() == std::io::ErrorKind::NotFound;
-    let described = describe(program, shell);
-    let program = program.map_or(shell, Path::new);
-    let error = anyhow::Error::new(error).context(described);
+    let error = anyhow::Error::new(error).context(describe(program, shell));
     if not_found {
-        error.context(ProgramNotFound {
-            exists: program_exists(program, home),
-        })
+        error.context(ProgramNotFound)
     } else {
         error
-    }
-}
-
-/// Whether `program` exists where exec looks for it: relative to the session's
-/// home when it names a path, otherwise in the fixed `PATH`.
-fn program_exists(program: &Path, home: &Path) -> bool {
-    if program.components().count() > 1 {
-        home.join(program).exists()
-    } else {
-        DEFAULT_PATH
-            .split(':')
-            .any(|dir| Path::new(dir).join(program).exists())
     }
 }
 
@@ -1016,7 +984,7 @@ mod tests {
         };
         assert!(!refused.is::<ProgramNotFound>(), "{refused:#}");
         // A script whose interpreter is missing: still 127, as from a shell,
-        // but not described as a missing command.
+        // and the same message, so the server need not look at the file.
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("orphan.sh");
         std::fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
@@ -1026,7 +994,16 @@ mod tests {
             panic!("a script without an interpreter ran");
         };
         assert!(orphan.is::<ProgramNotFound>(), "{orphan:#}");
-        assert!(format!("{orphan:#}").contains("required file not found"));
+        assert_eq!(
+            orphan
+                .downcast_ref::<ProgramNotFound>()
+                .unwrap()
+                .to_string(),
+            missing
+                .downcast_ref::<ProgramNotFound>()
+                .unwrap()
+                .to_string()
+        );
     }
 
     #[tokio::test]
