@@ -471,6 +471,8 @@ impl ChildExec {
             }
         }
         drop_privileges(self.switch, &self.groups, self.uid, self.gid)?;
+        // After the drop, so the new keyring belongs to the session's account.
+        join_new_session_keyring()?;
         self.program.exec()
     }
 }
@@ -662,6 +664,79 @@ fn clear_inheritable_capabilities() -> std::io::Result<()> {
     reason = "same pre-exec contract on every Unix platform"
 )]
 fn clear_inheritable_capabilities() -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Give the session a kernel session keyring of its own.
+///
+/// A session keyring survives fork, the identity change and exec, and whoever
+/// holds one has possessor rights on the keys in it, whatever their UID.
+/// Without this every session would hold the daemon's keyring: each account
+/// could read what another stored there, and what the daemon's own login left
+/// in it. PAM's `pam_keyinit` does this for sshd; qsh uses no PAM.
+///
+/// A failure refuses the session, a full key quota included: the account fills
+/// its own quota, so carrying on would let it keep the shared keyring.
+///
+/// Two environments have nothing to share, and the session carries on: a
+/// kernel built without keyrings (`ENOSYS`), and a sandbox whose syscall
+/// filter denies `keyctl` altogether, as Docker's default seccomp profile does.
+/// That shows as `EPERM`, which the kernel itself never returns for this call,
+/// and is confirmed with a second, read-only `keyctl`. The filter belongs to
+/// the daemon's environment and is in place before the session's account runs
+/// anything, so a client cannot bring this case about.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(
+    unsafe_code,
+    reason = "keyctl is an async-signal-safe pre-exec syscall"
+)]
+fn join_new_session_keyring() -> std::io::Result<()> {
+    // SAFETY: a null name asks for a new anonymous keyring; no memory is
+    // passed to the kernel.
+    let joined = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            libc::c_long::from(libc::KEYCTL_JOIN_SESSION_KEYRING),
+            std::ptr::null::<libc::c_char>(),
+        )
+    };
+    if joined >= 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOSYS) => Ok(()),
+        Some(libc::EPERM) if keyctl_is_filtered() => Ok(()),
+        _ => Err(error),
+    }
+}
+
+/// Whether a syscall filter denies even a `keyctl` that only asks for the
+/// session keyring's ID, without creating one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(
+    unsafe_code,
+    reason = "keyctl is an async-signal-safe pre-exec syscall"
+)]
+fn keyctl_is_filtered() -> bool {
+    // SAFETY: integer arguments only.
+    let id = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            libc::c_long::from(libc::KEYCTL_GET_KEYRING_ID),
+            libc::c_long::from(libc::KEY_SPEC_SESSION_KEYRING),
+            libc::c_long::from(0_i32),
+        )
+    };
+    id < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "same pre-exec contract on every Unix platform"
+)]
+fn join_new_session_keyring() -> std::io::Result<()> {
     Ok(())
 }
 
@@ -994,6 +1069,94 @@ mod tests {
         assert!(!out.lines().any(|line| line.starts_with("LD_PRELOAD=")));
         assert!(!out.lines().any(|line| line.starts_with("TERM=")));
         assert!(out.lines().any(|line| line == "LC_ALL=C"));
+    }
+
+    /// Every session held the daemon's session keyring, so one account could
+    /// read the keys another had stored in it (threat model, actor 3: "It
+    /// runs only as the mapped account ... with no daemon privileges").
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code, reason = "keyctl and add_key have no safe wrapper")]
+    #[tokio::test]
+    async fn sessions_do_not_share_the_servers_session_keyring() {
+        // Permissions for the possessor alone. `/proc/keys` then lists the
+        // key only to a process that holds the keyring it is in: not to
+        // another process of the same user, and not to root.
+        const POSSESSOR_ONLY: libc::c_long = 0x3f00_0000;
+        let keys_seen_by = |output: &[u8]| String::from_utf8_lossy(output).into_owned();
+
+        // This thread stands in for the daemon: a session keyring of its own,
+        // as a service manager or a login gives it, holding one key.
+        // SAFETY: a null name asks for a new anonymous keyring.
+        let joined = unsafe {
+            libc::syscall(
+                libc::SYS_keyctl,
+                libc::c_long::from(libc::KEYCTL_JOIN_SESSION_KEYRING),
+                std::ptr::null::<libc::c_char>(),
+            )
+        };
+        if joined < 0 {
+            eprintln!(
+                "skipping: no kernel keyrings here: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let description = format!("qsh-test-{}-{nanos}", std::process::id());
+        let c_description = CString::new(description.as_str()).unwrap();
+        let payload = b"secret";
+        // SAFETY: NUL-terminated type and description, and a payload with
+        // its length.
+        let key = unsafe {
+            libc::syscall(
+                libc::SYS_add_key,
+                c"user".as_ptr(),
+                c_description.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                libc::c_long::from(libc::KEY_SPEC_SESSION_KEYRING),
+            )
+        };
+        assert!(key > 0, "add_key: {}", std::io::Error::last_os_error());
+        // SAFETY: integer arguments only.
+        let restricted = unsafe {
+            libc::syscall(
+                libc::SYS_keyctl,
+                libc::c_long::from(libc::KEYCTL_SETPERM),
+                key,
+                POSSESSOR_ONLY,
+            )
+        };
+        assert_eq!(restricted, 0, "{}", std::io::Error::last_os_error());
+
+        // The control: an ordinary child keeps the keyring and sees the key,
+        // so its absence below means something.
+        let inherited = std::process::Command::new("cat")
+            .arg("/proc/keys")
+            .output()
+            .unwrap();
+        assert!(
+            keys_seen_by(&inherited.stdout).contains(&description),
+            "a child that inherits the keyring should see its key"
+        );
+
+        let user = current_user().unwrap();
+        for pty in [false, true] {
+            let mut sp = spawn(&user, &request(&["cat", "/proc/keys"], pty)).unwrap();
+            let mut out = Vec::new();
+            match &mut sp.io {
+                ChildIo::Pty(master) => master.read_to_end(&mut out).await.unwrap(),
+                ChildIo::Pipes { stdout, .. } => stdout.read_to_end(&mut out).await.unwrap(),
+            };
+            assert!(sp.child.wait().await.unwrap().success());
+            assert!(
+                !keys_seen_by(&out).contains(&description),
+                "a session must not hold the server's session keyring"
+            );
+        }
     }
 
     #[tokio::test]

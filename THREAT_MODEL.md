@@ -49,10 +49,10 @@ Boundaries:
 
 - It runs only as the mapped account, with that account's supplementary
   groups, and with no daemon privileges. That means no leftover real, saved,
-  or effective IDs, inheritable or ambient capabilities, file descriptors, or
-  environment beyond the allowlist. A non-root daemon can serve only its own
-  account and keeps the groups it started with; the README documents that
-  deployment's limits.
+  or effective IDs, inheritable or ambient capabilities, file descriptors,
+  session keyring, or environment beyond the allowlist. A non-root daemon can
+  serve only its own account and keeps the groups it started with; the README
+  documents that deployment's limits.
 - Policy is enforced for every session: `allow_shell`, `allow_exec`, the
   `argv[0]` filter (exact match, never basename), expiry, and revocation.
   Revocation and expiry also end existing connections within about two

@@ -361,6 +361,11 @@ against, the boundaries it promises, and the trade-offs already decided.
   `COLORTERM`, `LC_*` and `QSH_*` survive; `PATH` is fixed by the server. The
   remote process gets a fresh session (`setsid`) and, when root, a full
   privilege drop of real, effective and saved IDs, verified before `exec`.
+  It also gets a kernel session keyring of its own, as `pam_keyinit` gives an
+  sshd session: sessions hold neither the daemon's keyring nor each other's.
+  A session is refused if the kernel will not create one, except where there
+  are no keyrings to share: a kernel built without them, or a container whose
+  seccomp profile blocks `keyctl` (Docker's default).
   The supplementary groups are resolved *before* the fork: looking them up
   afterwards would mean calling NSS in a forked child, which is not
   async-signal-safe and deadlocks under LDAP or SSSD.
