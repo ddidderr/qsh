@@ -323,6 +323,10 @@ against, the boundaries it promises, and the trade-offs already decided.
   child, I/O tasks, and cleanup have ended; reconnecting does not reset it.
   Excess streams are reset promptly. Output queues hold at most eight 64 KiB
   chunks per session, with separate QUIC transport buffers.
+  Memory has a ceiling, not a quota: QUIC may hold up to 8 MiB of unread
+  input per session and 32 MiB of unacknowledged output per connection. At
+  the limits above that is about 1.3 GiB for one key and about 9 GiB for the
+  whole server.
   Over-limit connections are dropped silently rather than answered, and
   failures before authentication are counted and reported in batches rather
   than logged one line per attempt.
