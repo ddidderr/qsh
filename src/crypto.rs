@@ -37,8 +37,14 @@ impl Fingerprint {
     /// # Errors
     /// Fails if the bytes are not a parseable X.509 certificate.
     pub fn of_cert(der: &[u8]) -> Result<Self> {
-        let cert = parse_exact_certificate(der)?;
-        Ok(Self(Sha256::digest(cert.public_key().raw).into()))
+        // The key comes from the parser that also checks the handshake
+        // signature against it (rustls-webpki, through rustls). Were a second
+        // parser to say where the key is, a certificate the two read
+        // differently could prove one key and be authorized as another.
+        let der = CertificateDer::from(der);
+        let cert = rustls::server::ParsedCertificate::try_from(&der)
+            .map_err(|e| anyhow!("malformed certificate: {e}"))?;
+        Ok(Self(Sha256::digest(cert.subject_public_key_info()).into()))
     }
 
     /// Parse the `sha256:<hex>` textual form.
@@ -590,6 +596,20 @@ impl ClientCertVerifier for AuthorizedClientVerifier {
 )]
 mod tests {
     use super::*;
+
+    /// The fingerprint is taken from rustls-webpki's reading of the
+    /// certificate. It must be the value x509-parser gave before, or every
+    /// existing pin and authorization would stop matching.
+    #[test]
+    fn fingerprint_covers_the_subject_public_key_info_as_encoded() {
+        let (cert_pem, _) = generate_identity("test", &["localhost".into()], 30).unwrap();
+        let der = cert_from_pem(&cert_pem).unwrap();
+        let parsed = parse_exact_certificate(&der).unwrap();
+        assert_eq!(
+            Fingerprint::of_cert(&der).unwrap(),
+            Fingerprint(Sha256::digest(parsed.public_key().raw).into())
+        );
+    }
 
     #[test]
     fn fingerprint_is_stable_and_round_trips() {
