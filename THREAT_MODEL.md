@@ -20,13 +20,15 @@ Boundaries qsh must hold:
 - They cannot authenticate, open a session stream, or reach any code that
   parses a session request.
 - They cannot hold server resources beyond the pre-authentication budgets:
-  32 handshakes in flight, at most 4 from one source address, a 5 s
-  handshake deadline, QUIC address validation (retry) before work is done.
+  32 handshakes in flight, at most 4 from one source, a 5 s handshake
+  deadline, QUIC address validation (retry) before work is done. One source
+  is an IPv4 address or an IPv6 /64, which is what a single IPv6 host has.
 - They cannot make the server write one log line per attempt. Failures are
   counted and reported in batches.
 
-Not promised: surviving a distributed flood from many addresses. That is the
-host firewall's job, as the README states.
+Not promised: surviving a distributed flood from many addresses, or from one
+IPv6 allocation wider than a /64. That is the host firewall's job, as the
+README states.
 
 ### 2. On-path network attacker
 

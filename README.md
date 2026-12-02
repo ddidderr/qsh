@@ -312,6 +312,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   Within the handshake budget, no single source address may hold more than 4
   slots at once, which is what keeps one address from filling the pool and
   locking out everyone else — separate budgets alone would not do that.
+  Over IPv6 the whole /64 counts as one source address: a single IPv6 host
+  can use every address in its /64.
   After authentication, one client key may hold at most 32 established
   connections, leaving room for other authorized keys.
   Independently, at most 128 sessions in total and 32 per key can be preparing,
@@ -339,8 +341,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   distributed flood from many addresses — for that, put the port behind
   whatever the host already uses for the rest of its services.
 
-  Clients behind one NAT address share that address's 4 handshake slots. An
-  attempt over the limit gets no answer, and the client sends it again on
+  Clients behind one NAT address, or in one IPv6 /64, share 4 handshake
+  slots. An attempt over the limit gets no answer, and the client sends it again on
   QUIC's retransmission timer, about 1, 3 and 7 seconds after the first. So
   when many clients behind one address connect at the same moment over a WAN
   path, about four get in per retry: of 32 at once, about 16 log in, and a

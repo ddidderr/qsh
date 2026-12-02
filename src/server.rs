@@ -89,12 +89,13 @@ const MAX_PROGRAM_LEN: usize = 4096;
 /// lock out the people with keys.
 const MAX_HANDSHAKES: usize = 32;
 
-/// Handshakes in flight from any single address.
+/// Handshakes in flight from any single source: an IPv4 address or an IPv6
+/// /64 ([`handshake_source`]).
 ///
 /// The global budget alone is not fairness: one reachable source can hold all
 /// of it for the length of the handshake deadline, over and over, and no new
 /// client gets in — even though established sessions are unaffected. Capping
-/// each address leaves room for at least `MAX_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE`
+/// each source leaves room for at least `MAX_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE`
 /// distinct clients to be starting at once.
 const MAX_HANDSHAKES_PER_SOURCE: usize = 4;
 
@@ -203,11 +204,10 @@ pub async fn serve(
 
         // Over any of the limits: drop it silently. Refusing would send a
         // packet per attempt, which is a reflection lever of its own.
-        let source = incoming.remote_address().ip();
         let (Ok(permit), Ok(handshake_permit), Some(source_slot)) = (
             Arc::clone(&connections).try_acquire_owned(),
             Arc::clone(&handshakes).try_acquire_owned(),
-            per_source.try_acquire(source),
+            per_source.try_acquire(incoming.remote_address().ip()),
         ) else {
             counters
                 .rejected
@@ -326,11 +326,11 @@ fn record_connection_outcome(
     }
 }
 
-/// Counts handshakes in flight per source address.
+/// Counts handshakes in flight per source ([`handshake_source`]).
 ///
 /// Deliberately not a rate limiter: nothing is remembered once an attempt
 /// finishes, so there is no table to grow and nothing to expire. It only stops
-/// one address from occupying the whole handshake budget at any instant.
+/// one source from occupying the whole handshake budget at any instant.
 #[derive(Debug, Default)]
 struct PerSourceHandshakes {
     in_flight: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
@@ -342,8 +342,29 @@ struct SourceSlot {
     source: std::net::IpAddr,
 }
 
+/// What the handshake cap counts as one source: an IPv4 address, or an IPv6
+/// /64.
+///
+/// A /64 is the smallest network an IPv6 host is normally given, and the host
+/// may use any address in it. Counted by full address, one machine would be
+/// as many sources as it liked, and eight of its addresses would fill the
+/// whole handshake budget.
+///
+/// An IPv4 client reaching a dual-stack socket arrives as `::ffff:a.b.c.d`.
+/// It is counted as its IPv4 address: all of those share one /64.
+fn handshake_source(address: std::net::IpAddr) -> std::net::IpAddr {
+    match address.to_canonical() {
+        std::net::IpAddr::V6(address) => {
+            let network = address.to_bits() & !u128::from(u64::MAX);
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from_bits(network))
+        }
+        v4 @ std::net::IpAddr::V4(_) => v4,
+    }
+}
+
 impl PerSourceHandshakes {
-    fn try_acquire(self: &Arc<Self>, source: std::net::IpAddr) -> Option<SourceSlot> {
+    fn try_acquire(self: &Arc<Self>, address: std::net::IpAddr) -> Option<SourceSlot> {
+        let source = handshake_source(address);
         let mut in_flight = crate::sync::mutex(&self.in_flight);
         let count = in_flight.entry(source).or_insert(0);
         if *count >= MAX_HANDSHAKES_PER_SOURCE {
@@ -2644,6 +2665,42 @@ mod tests {
         drop(rx);
         let pump = spawn_pump(&b"output"[..], tx, Frame::Stdout);
         assert_eq!(pump.task.await.unwrap(), PumpEnd::ClientGone);
+    }
+
+    /// One IPv6 host was as many sources as it had addresses, so eight
+    /// addresses from its /64 filled the handshake budget (threat model,
+    /// actor 1: "at most 4 from one source").
+    #[test]
+    fn an_ipv6_network_is_one_handshake_source() {
+        let limiter = Arc::new(PerSourceHandshakes::default());
+        let address = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+
+        let held: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|host| {
+                limiter
+                    .try_acquire(address(&format!("2001:db8:0:1::{host:x}")))
+                    .expect("within the per-source cap")
+            })
+            .collect();
+        assert!(
+            limiter
+                .try_acquire(address("2001:db8:0:1:ffff:ffff:ffff:ffff"))
+                .is_none(),
+            "another address of the same /64 got past the cap"
+        );
+        let neighbour = limiter.try_acquire(address("2001:db8:0:2::1"));
+        assert!(neighbour.is_some(), "the next /64 is a different source");
+
+        // IPv4 clients of a dual-stack socket all sit in one /64, and must
+        // still be told apart, and counted with their plain IPv4 form.
+        let mapped: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|_| limiter.try_acquire(address("::ffff:203.0.113.7")).unwrap())
+            .collect();
+        assert!(limiter.try_acquire(address("203.0.113.7")).is_none());
+        assert!(limiter.try_acquire(address("::ffff:203.0.113.8")).is_some());
+
+        drop((held, neighbour, mapped));
+        assert!(crate::sync::mutex(&limiter.in_flight).is_empty());
     }
 
     #[test]
