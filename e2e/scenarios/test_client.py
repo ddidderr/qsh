@@ -30,12 +30,12 @@ def test_keygen_writes_a_private_key_and_refuses_to_overwrite(make_client):
 @pytest.mark.plan("CLI-03")
 def test_known_hosts_add_list_remove_and_normalization(make_client, server):
     client = make_client("alice", authorize_as="alice", pin=False)
-    client.subcommand("known-hosts", "add", "SERVER:2222", server.fp)
+    client.subcommand("known-hosts", "add", "SERVER:303", server.fp)
     listing = client.subcommand("known-hosts", "list").stdout
     assert server.fp in listing
     # Host names are case-normalized: the lower-case spelling uses the pin.
     assert client.run("server", "true", options=("--refuse-new",)).rc == 0
-    client.subcommand("known-hosts", "remove", "server:2222")
+    client.subcommand("known-hosts", "remove", "server:303")
     assert server.fp not in client.subcommand("known-hosts", "list").stdout
     assert client.run("server", "true", options=("--refuse-new",)).rc == 255
 
@@ -48,8 +48,8 @@ def test_adding_a_pin_replaces_the_old_one_and_fails_closed(make_client, server,
     real server then refuses the key it no longer trusts.
     """
     client = make_client("alice", authorize_as="alice", pin=False)
-    client.subcommand("known-hosts", "add", "server:2222", server.fp)
-    client.subcommand("known-hosts", "add", "SERVER:2222", fast_server.fp)
+    client.subcommand("known-hosts", "add", "server:303", server.fp)
+    client.subcommand("known-hosts", "add", "SERVER:303", fast_server.fp)
     listing = client.subcommand("known-hosts", "list").stdout
     assert fast_server.fp in listing and server.fp not in listing, listing
     assert client.run("server", "true").rc == 255
@@ -60,7 +60,7 @@ def test_quiet_suppresses_qshs_own_messages(make_client, server):
     client = make_client("alice", authorize_as="alice", pin=False)
     loud = client.run("server", "true", options=("--accept-new",))
     assert loud.rc == 0 and "known hosts" in loud.stderr, loud.describe()
-    client.subcommand("known-hosts", "remove", "server:2222")
+    client.subcommand("known-hosts", "remove", "server:303")
     quiet = client.run("server", "true", options=("--accept-new", "-q"))
     assert quiet.rc == 0 and quiet.stderr == "", quiet.describe()
 
@@ -102,21 +102,21 @@ def test_ssh_options_are_refused_before_contacting_the_host(make_client, server,
 
 @pytest.mark.plan("CLI-07")
 def test_everything_after_the_host_is_the_remote_command(alice):
-    r = alice.run("server", "echo", "-p", "2222", "-o", "x")
-    assert r.rc == 0 and r.stdout.strip() == "-p 2222 -o x", r.describe()
+    r = alice.run("server", "echo", "-p", "303", "-o", "x")
+    assert r.rc == 0 and r.stdout.strip() == "-p 303 -o x", r.describe()
 
 
 @pytest.mark.plan("CLI-07")
 @pytest.mark.parametrize(
     "words",
-    [("-p", "2222"), ("-l", "alice"), ("-t",), ("-n",), ("-o", "BatchMode=yes"), ("--",)],
+    [("-p", "303"), ("-l", "alice"), ("-t",), ("-n",), ("-o", "BatchMode=yes"), ("--",)],
     ids=lambda words: words[0],
 )
 def test_options_after_the_host_are_the_remote_command(alice, words):
     """Documented divergence: qsh reads options only up to the host.
 
     ssh goes on reading options after the host until the first word that is
-    not one, so `ssh host -p 2222 uptime` uses port 2222. qsh hands every
+    not one, so `ssh host -p 303 uptime` uses port 303. qsh hands every
     word after the host to the server as the command (src/bin/qsh.rs:
     "Options are parsed only up to the host argument"). The misplaced
     option then fails loudly, as a program that does not exist, before the

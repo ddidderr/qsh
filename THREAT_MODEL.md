@@ -105,6 +105,13 @@ Boundaries:
   authorization reload or the management commands.
 - They cannot reach another account's session PTY or pipes. Descriptors are
   close-on-exec.
+- They cannot answer clients in the server's place. The default port is below
+  1024, which only root may bind, and the default listener holds it for IPv4
+  and IPv6 alike.
+
+Not promised: the same for an operator-chosen port from 1024 up, which any
+account may bind while the daemon is down. Pinned clients still refuse the
+impostor.
 
 ### 5. Local unprivileged user on the client host
 

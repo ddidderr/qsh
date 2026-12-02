@@ -153,9 +153,7 @@ pub async fn serve(
         Some(a) => a,
         None => cfg.listen_addr()?,
     };
-    let endpoint =
-        quinn::Endpoint::server(server_config(&identity, cfg, Arc::clone(&store))?, addr)
-            .with_context(|| format!("binding UDP {addr}"))?;
+    let endpoint = open_endpoint(addr, server_config(&identity, cfg, Arc::clone(&store))?)?;
 
     eprintln!(
         "qsh-server: listening on {} ({} authorized client(s))",
@@ -324,6 +322,66 @@ fn record_connection_outcome(
         }
         Ok(Authenticated::Yes) => {}
     }
+}
+
+/// Open the QUIC endpoint on `addr`.
+fn open_endpoint(addr: SocketAddr, config: quinn::ServerConfig) -> Result<quinn::Endpoint> {
+    bind_listener(addr)
+        .and_then(|socket| {
+            quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+        })
+        .map_err(|error| {
+            let unprivileged = error.kind() == std::io::ErrorKind::PermissionDenied
+                && (1..1024).contains(&addr.port());
+            let error = anyhow::Error::new(error).context(format!("binding UDP {addr}"));
+            if unprivileged {
+                error.context(
+                    "ports below 1024 need root: give `listen` or `--listen` a port from 1024 up",
+                )
+            } else {
+                error
+            }
+        })
+}
+
+/// Bind the listening socket.
+///
+/// `[::]` means every address the host has, of both families: one socket that
+/// takes IPv4 as well, whatever the `bindv6only` sysctl says. Left to that
+/// sysctl, or bound to `0.0.0.0` alone, the other family's side of the port
+/// would stay free for someone else to take, and the qsh client tries IPv6
+/// first. A kernel without IPv6 has only IPv4 addresses, and there the same
+/// setting binds `0.0.0.0`: nobody can take an IPv6 port that does not exist.
+fn bind_listener(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    if !matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.is_unspecified()) {
+        return std::net::UdpSocket::bind(addr);
+    }
+    let socket = match socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) {
+        Ok(socket) => socket,
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            return std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
+        }
+        Err(error) => return Err(error),
+    };
+    socket.set_only_v6(false)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// The peer's address as people write it. An IPv4 client of the dual-stack
+/// listener arrives as `::ffff:a.b.c.d`; logs and messages name `a.b.c.d`.
+fn peer_address(conn: &quinn::Connection) -> SocketAddr {
+    let address = conn.remote_address();
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 /// Counts handshakes in flight per source ([`handshake_source`]).
@@ -574,7 +632,7 @@ async fn handle_connection(
     // The handshake is over; stop occupying that budget.
     drop(handshake_permit);
 
-    let peer = conn.remote_address();
+    let peer = peer_address(&conn);
     let Ok(fingerprint) = peer_key(&conn) else {
         return Ok(Authenticated::No);
     };
@@ -610,7 +668,7 @@ async fn serve_connection_sessions(
     budget: &Arc<SessionBudget>,
     diagnostics: &Diagnostics,
 ) -> Result<()> {
-    let peer = conn.remote_address();
+    let peer = peer_address(conn);
     let mut sessions = JoinSet::new();
     let mut policy_tick = tokio::time::interval(RELOAD_INTERVAL);
     policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1309,7 +1367,7 @@ async fn run_session(
     if let Err(narrowed) = leader_exited {
         control.stop().await;
         if let Some(narrowed) = narrowed {
-            let peer = conn.remote_address();
+            let peer = peer_address(&conn);
             return end_narrowed(
                 &mut guard,
                 &mut child,
@@ -1369,7 +1427,7 @@ async fn run_session(
         Err(narrowed) => {
             control.stop().await;
             if let Some(narrowed) = narrowed {
-                let peer = conn.remote_address();
+                let peer = peer_address(&conn);
                 return end_narrowed(
                     &mut guard,
                     &mut child,
@@ -1477,7 +1535,7 @@ async fn run_session(
                 _ = policy_tick.tick() => match standing(&authorization) {
                     Standing::Allowed | Standing::Withdrawn => {}
                     Standing::Narrowed(narrowed) => {
-                        record_narrowed(diagnostics, conn.remote_address(), &narrowed);
+                        record_narrowed(diagnostics, peer_address(&conn), &narrowed);
                         break false;
                     }
                 },

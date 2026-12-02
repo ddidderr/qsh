@@ -67,7 +67,7 @@ def fast_server(env: Environment) -> QshServer:
     srv.fp = srv.keygen()
     srv.node.write(
         "/etc/qsh/qsh-server.toml",
-        f'listen = "0.0.0.0:2222"\nidle_timeout_secs = {FAST_IDLE_TIMEOUT}\nkeepalive_secs = {FAST_KEEPALIVE}\n',
+        f'listen = "0.0.0.0:303"\nidle_timeout_secs = {FAST_IDLE_TIMEOUT}\nkeepalive_secs = {FAST_KEEPALIVE}\n',
     )
     srv.start()
     return srv
@@ -145,11 +145,11 @@ def make_client(env: Environment, server: QshServer) -> Iterator[Callable[..., Q
 def make_link(env: Environment) -> Iterator[Callable[..., NetLink]]:
     """Factory for a netsim relay in front of a server, closed afterwards.
 
-        link = make_link("server:2222", loss=0.02, delay_ms=20)
+        link = make_link("server:303", loss=0.02, delay_ms=20)
     """
     links: list[NetLink] = []
 
-    def factory(target: str = "server:2222", **impairment) -> NetLink:
+    def factory(target: str = "server:303", **impairment) -> NetLink:
         link = NetLink(env.node("netsim"), target, **impairment)
         links.append(link)
         return link

@@ -72,7 +72,9 @@ default `/etc/qsh/qsh-server.toml`, and creates `/etc/qsh/authorized/`. It
 prints the host key fingerprint.
 
 Without root, everything moves to `~/.config/qsh-server` and the server can
-only run sessions as the account it runs under.
+only run sessions as the account it runs under. It cannot bind the default
+port either: give it one from 1024 up with `listen` or `--listen`, and
+clients the same with `-p`.
 
 `serve` runs in the foreground; stop it with Ctrl-C. It ignores SIGHUP, so
 closing the terminal leaves it running, holding the port, with nowhere to log.
@@ -112,7 +114,7 @@ sudo qsh-server revoke alice-laptop
 
 ```
 qsh server
-The authenticity of host 'server:2222' cannot be established.
+The authenticity of host 'server:303' cannot be established.
 Key fingerprint is sha256:1f0c….
 Are you sure you want to continue connecting (yes/no)? yes
 ```
@@ -122,7 +124,7 @@ The fingerprint is stored in `~/.config/qsh/known_hosts`. To skip the prompt
 printed:
 
 ```
-qsh known-hosts add server:2222 sha256:1f0c…
+qsh known-hosts add server:303 sha256:1f0c…
 ```
 
 ## rsync
@@ -194,7 +196,7 @@ exec qsh "${args[@]}" sh -c "$1"
 ```
 export GIT_SSH_COMMAND=qsh-git GIT_SSH_VARIANT=ssh
 git clone server:repo.git
-git clone ssh://server:2222/srv/repo.git
+git clone ssh://server:303/srv/repo.git
 ```
 
 `GIT_SSH_VARIANT=ssh` makes git pass the port of an `ssh://` URL as `-p`.
@@ -400,10 +402,16 @@ helpers, or Windows support.
 `/etc/qsh/qsh-server.toml`:
 
 ```toml
-listen = "0.0.0.0:2222"     # QUIC is UDP; this does not collide with sshd
+listen = "[::]:303"         # UDP; every IPv4 and IPv6 address
 idle_timeout_secs = 60      # also how quickly a killed client is cleaned up
 keepalive_secs = 15
 ```
+
+`[::]` is one socket for both address families; on a kernel without IPv6 it
+is IPv4 alone. `0.0.0.0` is IPv4 only. The port is below 1024 so that only
+root can bind it. On a port from 1024 up, any local user can take the
+server's place whenever the daemon is down: a client that has pinned the host
+key refuses the impostor, a client connecting for the first time cannot tell.
 
 An absent default configuration file uses the built-in defaults. An explicitly
 selected `qsh-server serve --config FILE` must exist and be readable and valid;
@@ -468,7 +476,7 @@ qsh [options] [user@]host [command [args...]]
 
 | Option | Meaning |
 |---|---|
-| `-p, --port PORT` | UDP port, default 2222 |
+| `-p, --port PORT` | UDP port, default 303 |
 | `-l USER` | Log in as USER; must match what the server authorized |
 | `-i, --identity DIR` | Directory holding `id.crt`/`id.key` |
 | `-t` / `-T` | Force / forbid a remote terminal |
@@ -483,7 +491,7 @@ qsh [options] [user@]host [command [args...]]
 Subcommands: `qsh keygen`, `qsh fingerprint`, `qsh known-hosts list|add|remove`.
 
 Options go before the host: everything after it is the remote command, so
-`qsh host ls -l` runs `ls -l` and `qsh host -p 2222 true` runs `-p` remotely.
+`qsh host ls -l` runs `ls -l` and `qsh host -p 303 true` runs `-p` remotely.
 There is no ssh-style `-o`, `-v`, `-C`, `-a` or `-x`; each is an unknown option
 like any other. Choose the host-key policy with `--accept-new` or
 `--refuse-new`.
@@ -596,7 +604,7 @@ five starts within ten seconds, a `systemctl restart` included, and the unit
 stays failed. The repository ships this unit, with comments and a few more
 settings, as `contrib/qsh-server.service`.
 
-Open the port with `ufw allow 2222/udp` (or the nftables equivalent) — UDP,
+Open the port with `ufw allow 303/udp` (or the nftables equivalent) — UDP,
 not TCP. This is the single most common reason a first connection times out.
 
 qsh-server has nothing to reload, so the unit has no `ExecReload=` and

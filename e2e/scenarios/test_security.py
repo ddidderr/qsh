@@ -137,7 +137,7 @@ def test_local_users_on_the_client_cannot_reach_alices_identity(alice, env):
     assert node.run(["stat", "-c", "%a", "/home/alice/.config/qsh/id.key"], check=True).stdout.strip() == "600"
     r = node.run(["cat", "/home/alice/.config/qsh/id.key"], user="bob")
     assert r.rc != 0, r.describe()
-    r = node.run(["sh", "-c", "echo 'server:2222 sha256:00' >> /home/alice/.config/qsh/known_hosts"], user="bob")
+    r = node.run(["sh", "-c", "echo 'server:303 sha256:00' >> /home/alice/.config/qsh/known_hosts"], user="bob")
     assert r.rc != 0, r.describe()
 
 
@@ -198,7 +198,7 @@ def test_unauthenticated_noise_does_not_disturb_service(make_client, alice, serv
         "import os, socket\n"
         "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
         "for i in range(3000):\n"
-        "    s.sendto(os.urandom(1200 if i % 2 else 40), ('server', 2222))\n"
+        "    s.sendto(os.urandom(1200 if i % 2 else 40), ('server', 303))\n"
     )
     since = server.cursor()
     flood.run(["python3", "-c", junk], check=True)
@@ -280,7 +280,7 @@ def test_the_handshake_pool_filled_from_many_addresses(make_client, alice, serve
         links = []
         for ip in addresses:
             netsim.run(["ip", "addr", "replace", f"{ip}/{prefix}", "dev", "eth0"], check=True)
-            link = make_link("server:2222", source_ip=ip, max_datagram_down=1150)
+            link = make_link("server:303", source_ip=ip, max_datagram_down=1150)
             stranger.pin(link.host, server.fp, port=link.port)
             links.append(link)
         # An established session that prints a line every 0.25 s for 15 s.

@@ -41,7 +41,7 @@ def pipeline(client, script: str):
 @pytest.mark.plan("NET-01")
 def test_interactive_latency_and_loss_do_not_corrupt_a_session(alice, server, make_link):
     """A long session across 150 ms RTT, 3% loss, jitter, reordering and duplicates."""
-    link = make_link("server:2222", delay_ms=75, jitter_ms=20, loss=0.03, reorder=0.03, duplicate=0.02)
+    link = make_link("server:303", delay_ms=75, jitter_ms=20, loss=0.03, reorder=0.03, duplicate=0.02)
     alice.pin(link.host, server.fp, port=link.port)
     r = alice.run("netsim", *ticker(40, 0.1), port=link.port, timeout=120)
     assert r.rc == 0, r.describe()
@@ -53,7 +53,7 @@ def test_interactive_latency_and_loss_do_not_corrupt_a_session(alice, server, ma
 
 @pytest.mark.plan("NET-02")
 def test_a_short_outage_is_survived(alice_fast, fast_server, make_link):
-    link = make_link("server2:2222")
+    link = make_link("server2:303")
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     proc = start(alice_fast, "netsim", *ticker(40), port=link.port)
     time.sleep(2)
@@ -67,7 +67,7 @@ def test_a_short_outage_is_survived(alice_fast, fast_server, make_link):
 
 @pytest.mark.plan("NET-03")
 def test_an_outage_past_the_idle_timeout_ends_both_sides(alice_fast, fast_server, make_link):
-    link = make_link("server2:2222")
+    link = make_link("server2:303")
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     marker = "4242.25"
     proc = start(alice_fast, "netsim", "sleep", marker, port=link.port)
@@ -85,7 +85,7 @@ def test_an_outage_past_the_idle_timeout_ends_both_sides(alice_fast, fast_server
 @pytest.mark.plan("NET-04")
 def test_nat_rebinding_mid_session(alice, server, make_link):
     """The relay moves the flow to a new source port, as a NAT would."""
-    link = make_link("server:2222")
+    link = make_link("server:303")
     alice.pin(link.host, server.fp, port=link.port)
     proc = start(alice, "netsim", *ticker(60, 0.2), port=link.port)
     time.sleep(2)
@@ -114,7 +114,7 @@ def test_client_address_change_mid_session(alice, server, env):
 @pytest.mark.plan("NET-06")
 def test_relay_source_address_change_mid_session(alice, server, env, make_link):
     """The flow reaches the server from a different IP address part way through."""
-    link = make_link("server:2222")
+    link = make_link("server:303")
     alice.pin(link.host, server.fp, port=link.port)
     second = env.spare_ip(20)
     env.node("netsim").run(["ip", "addr", "replace", f"{second}/{env.subnet().prefixlen}", "dev", "eth0"], check=True)
@@ -128,7 +128,7 @@ def test_relay_source_address_change_mid_session(alice, server, env, make_link):
 
 @pytest.mark.plan("NET-07")
 def test_connect_timeout_against_a_silent_peer(alice, server, make_link):
-    link = make_link("server:2222", blackhole=True)
+    link = make_link("server:303", blackhole=True)
     alice.pin(link.host, server.fp, port=link.port)
     begin = time.monotonic()
     r = alice.run("netsim", "true", port=link.port, options=("--connect-timeout", "3"), timeout=60)
@@ -177,7 +177,7 @@ def test_a_dead_first_address_falls_back_to_a_live_one(alice, server, env):
     """A name with two addresses, the first one dead, still connects quickly.
 
     The client tries addresses in sorted order, so the dead one must sort
-    first: the network's gateway, where nothing answers on UDP 2222.
+    first: the network's gateway, where nothing answers on UDP 303.
     """
     dead = str(env.subnet().network_address + 1)
     live = server.node.ip
@@ -220,7 +220,7 @@ def test_handshakes_complete_over_a_lossy_link(alice, server, make_link):
     """
     times = []
     for seed in range(1, 9):
-        link = make_link("server:2222", seed=seed, loss=0.1, delay_ms=LOSSY_DELAY_MS)
+        link = make_link("server:303", seed=seed, loss=0.1, delay_ms=LOSSY_DELAY_MS)
         alice.pin(link.host, server.fp, port=link.port)
         r, took = timed_login(alice, link)
         assert r.rc == 0 and r.stdout == "LOGIN-OK\n", f"seed {seed}: {r.describe()}"
@@ -231,7 +231,7 @@ def test_handshakes_complete_over_a_lossy_link(alice, server, make_link):
 @pytest.mark.plan("NET-13")
 def test_a_hopeless_link_fails_within_the_connect_timeout(alice, server, make_link):
     """90% loss each way: no handshake, and qsh says so when its timeout expires."""
-    link = make_link("server:2222", seed=1, loss=0.9, delay_ms=LOSSY_DELAY_MS)
+    link = make_link("server:303", seed=1, loss=0.9, delay_ms=LOSSY_DELAY_MS)
     alice.pin(link.host, server.fp, port=link.port)
     r, took = timed_login(alice, link)
     print(f"status {r.rc} after {took:.1f}s: {r.stderr.strip()}")
@@ -268,7 +268,7 @@ def deadline_logins(env, alice, server):
     def login(path):
         if path not in done:
             impairment, options, _ = DEADLINE_PATHS[path]
-            link = NetLink(env.node("netsim"), "server:2222", **impairment)
+            link = NetLink(env.node("netsim"), "server:303", **impairment)
             links.append(link)
             alice.pin(link.host, server.fp, port=link.port)
             since = server.cursor()
@@ -322,7 +322,7 @@ def test_a_handshake_past_the_server_deadline_is_named(path, deadline_logins):
 @pytest.mark.slow
 def test_outage_tolerance_with_the_default_timeouts(alice, server, make_link):
     """Default 60 s idle timeout: 30 s of silence is survived, 90 s is not."""
-    link = make_link("server:2222")
+    link = make_link("server:303")
     alice.pin(link.host, server.fp, port=link.port)
     proc = start(alice, "netsim", *ticker(60, 1), port=link.port)
     time.sleep(5)
@@ -365,7 +365,7 @@ def test_a_one_way_outage_ends_both_sides(dead, alice_fast, fast_server, make_li
     stdin every 0.25 s and server2 sends keep-alives every 2 s. So the side
     that still hears its peer really goes on hearing it, and must still give up.
     """
-    link = make_link("server2:2222")
+    link = make_link("server2:303")
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     marker = {"up": "4646.25", "down": "4646.5"}[dead]
     remote = alice_fast.argv("netsim", "sh", "-c", f"cat >/dev/null & exec sleep {marker}", port=link.port)
@@ -422,7 +422,7 @@ def test_bulk_data_survives_a_path_mtu_drop(direction, alice, server, make_link)
     The sender must notice the black hole from its losses alone, fall back to
     1,200-byte datagrams and finish the stream intact.
     """
-    link = make_link("server:2222", delay_ms=5)
+    link = make_link("server:303", delay_ms=5)
     alice.pin(link.host, server.fp, port=link.port)
     if direction == "down":
         remote = alice.argv("netsim", "seq", "1", str(SEQ_COUNT), port=link.port)
@@ -465,7 +465,7 @@ def test_a_path_below_the_quic_minimum_fails_to_connect_clearly(alice, server, m
     A client pads every datagram that carries its Initial to 1,200 bytes
     (RFC 9000, section 14.1), so not one of them reaches the server.
     """
-    link = make_link("server:2222", max_datagram=QUIC_MIN_DATAGRAM - 50)
+    link = make_link("server:303", max_datagram=QUIC_MIN_DATAGRAM - 50)
     alice.pin(link.host, server.fp, port=link.port)
     begin = time.monotonic()
     r = alice.run("netsim", "true", port=link.port, options=("--connect-timeout", "3"), timeout=60)
@@ -487,7 +487,7 @@ def test_bulk_output_on_a_path_that_falls_below_the_minimum_ends_at_the_idle_tim
     it why: every full datagram is lost, and only the idle timeout ends the
     session, on both sides, as an outage would. It must end, not stall.
     """
-    link = make_link("server2:2222")
+    link = make_link("server2:303")
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     # 450 MB, far more than the path carries before the cut: the output is
     # still flowing when the path shrinks. The count doubles as the marker.

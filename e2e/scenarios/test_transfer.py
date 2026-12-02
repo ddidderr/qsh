@@ -124,7 +124,7 @@ def test_rsync_secluded_args_handles_awkward_remote_paths(alice, server, workdir
 @pytest.mark.plan("XFER-05")
 def test_rsync_over_an_impaired_link(alice, server, workdirs, make_link):
     local, remote = workdirs
-    link = make_link("server:2222", loss=0.01, delay_ms=15, jitter_ms=10, reorder=0.01, duplicate=0.01)
+    link = make_link("server:303", loss=0.01, delay_ms=15, jitter_ms=10, reorder=0.01, duplicate=0.01)
     alice.pin(link.host, server.fp, port=link.port)
     # Small enough for a lossy link: the sender transmits sparse files in full.
     make_tree(alice.node, "alice", local, big="1M", sparse="2M")
@@ -146,7 +146,7 @@ def test_rsync_partial_transfer_resumes(alice_fast, fast_server, make_link):
     """
     name = unique("partial")
     local, remote = f"/home/alice/{name}-local", f"/home/alice/{name}-remote"
-    link = make_link("server2:2222", delay_ms=20)
+    link = make_link("server2:303", delay_ms=20)
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     qsh = f"{alice_fast.qsh_command} -p {link.port}"
     try:
@@ -259,7 +259,7 @@ def test_a_download_over_a_slow_link_is_complete(alice, server, workdirs, make_l
     session has to deliver the rest and only then report the exit status.
     """
     _, remote = workdirs
-    link = make_link("server:2222", delay_ms=40, loss=0.01)
+    link = make_link("server:303", delay_ms=40, loss=0.01)
     alice.pin(link.host, server.fp, port=link.port)
     server.node.sh(f"mkdir -p {remote} && head -c 16M /dev/urandom > {remote}/f && chown -R alice: {remote}")
     want = server.node.run(["sha256sum", f"{remote}/f"], check=True).stdout.split()[0]
@@ -284,7 +284,7 @@ def test_rsync_under_a_restricted_key(make_client, server, workdirs):
 def test_revoking_a_key_mid_rsync_stops_the_transfer(make_client, server, workdirs, make_link):
     local, remote = workdirs
     member = make_client("alice", authorize_as="alice")
-    link = make_link("server:2222", delay_ms=20)
+    link = make_link("server:303", delay_ms=20)
     member.pin(link.host, server.fp, port=link.port)
     member.shell(f"mkdir -p {local} && head -c 300M /dev/urandom > {local}/large.bin", timeout=120)
     server.node.run(["mkdir", "-p", remote], user="alice", check=True)
@@ -330,7 +330,7 @@ def test_git_over_qsh_through_the_documented_wrapper(alice, server):
         alice.node.run([*git, "-C", work, "commit", "-qm", "first"], user="alice", check=True)
         alice.node.run([*git, "-C", work, "push", "-q", "origin", "HEAD:main"], user="alice", env=env, check=True)
         # An ssh:// URL with a port, which git passes as -p.
-        url = f"ssh://server:2222/home/alice/{name}.git"
+        url = f"ssh://server:303/home/alice/{name}.git"
         alice.node.run([*git, "clone", "-q", "-b", "main", url, f"{work}-2"], user="alice", env=env, check=True)
         assert alice.node.read(f"{work}-2/file", user="alice") == b"from client1\n"
         alice.node.run([*git, "-C", f"{work}-2", "fetch", "-q"], user="alice", env=env, check=True)

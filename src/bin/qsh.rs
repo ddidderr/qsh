@@ -32,7 +32,7 @@ Usage:
   qsh known-hosts [-i DIR] remove <host:port>
 
 Options:
-  -p, --port PORT        Server port (default 2222, UDP)
+  -p, --port PORT        Server port (default 303, UDP)
   -l USER                Log in as USER (must match what the server authorized)
   -i, --identity DIR     Directory holding id.crt and id.key
   -t                     Force a remote terminal
