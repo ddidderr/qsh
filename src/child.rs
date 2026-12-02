@@ -247,8 +247,9 @@ pub(crate) fn spawn_prepared(
             (Command::new(&shell), OsString::from(format!("-{base}")))
         };
 
-    // The working directory is set in the pre-exec hook, after the inherited
-    // descriptors are gone: like exec, chdir can block on a slow filesystem.
+    // The working directory is set in the pre-exec hook: as the account, and
+    // after the inherited descriptors are gone, because chdir, like exec, can
+    // block on a slow filesystem.
     cmd.env_clear()
         .env("PATH", DEFAULT_PATH)
         .env("HOME", &home)
@@ -466,11 +467,14 @@ impl ChildExec {
             if self.controlling_terminal && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::chdir(self.program.home.as_ptr()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
         }
         drop_privileges(self.switch, &self.groups, self.uid, self.gid)?;
+        // After the drop: the walk to the home directory must be checked
+        // against the account's rights, not the daemon's.
+        // SAFETY: an async-signal-safe syscall on a NUL-terminated path.
+        if unsafe { libc::chdir(self.program.home.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         // After the drop, so the new keyring belongs to the session's account.
         join_new_session_keyring()?;
         self.program.exec()
@@ -1157,6 +1161,52 @@ mod tests {
                 "a session must not hold the server's session keyring"
             );
         }
+    }
+
+    /// The home directory was entered before the privilege drop, so root
+    /// walked the path and a session could start inside a directory its
+    /// account may not reach (threat model, actor 3: "with no daemon
+    /// privileges"). Needs root: `just test-root` runs it.
+    #[tokio::test]
+    async fn home_directory_is_entered_as_the_account() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        let home = private.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(dir.path(), 0o755);
+        set_mode(&home, 0o755);
+        let mut user = resolve_user("nobody").unwrap();
+        user.dir.clone_from(&home);
+
+        // Only root may pass `private`, so the account has no way in.
+        set_mode(&private, 0o700);
+        let Err(error) = spawn(&user, &request(&["pwd"], false)) else {
+            panic!("the session started in a directory its account cannot enter")
+        };
+        let denied = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+        assert!(denied, "{error:#}");
+
+        // The control: once the account may walk the path, it starts there.
+        set_mode(&private, 0o755);
+        let mut sp = spawn(&user, &request(&["pwd"], false)).unwrap();
+        let ChildIo::Pipes { stdout, .. } = &mut sp.io else {
+            panic!("expected pipes");
+        };
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        assert!(sp.child.wait().await.unwrap().success());
+        assert_eq!(Path::new(out.trim_end()), home.canonicalize().unwrap());
     }
 
     #[tokio::test]

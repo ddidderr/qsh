@@ -366,6 +366,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   A session is refused if the kernel will not create one, except where there
   are no keyrings to share: a kernel built without them, or a container whose
   seccomp profile blocks `keyctl` (Docker's default).
+  The home directory is entered after the drop, as the account: a home it may
+  not enter refuses the session.
   The supplementary groups are resolved *before* the fork: looking them up
   afterwards would mean calling NSS in a forked child, which is not
   async-signal-safe and deadlocks under LDAP or SSSD.

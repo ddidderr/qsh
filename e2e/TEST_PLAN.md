@@ -831,9 +831,6 @@ are not security findings under THREAT_MODEL.md.
   idle traffic.
 - **Idle detection takes the idle timeout plus up to one keep-alive** (60–75 s
   by default), not exactly the idle timeout the README states.
-- **A home directory root cannot enter** (NFS `root_squash`): the server
-  changes directory before dropping privileges, so every session for that
-  user fails.
 - **`known-hosts add` overwrites an existing, different pin silently**, and
   `authorize` accepts certificates outside their validity window.
 - **The "QUIC needs UDP" hint is unreachable**: it needs quinn's 60 s
