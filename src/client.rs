@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use quinn::crypto::rustls::QuicClientConfig;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
@@ -165,12 +164,7 @@ impl ServerCertVerifier for CaptureVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )?;
+        crypto::verify_signature(message, cert, dss)?;
         let fp = Fingerprint::of_cert(cert)
             .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
         *crate::sync::mutex(&self.seen) = Some(fp);
@@ -180,9 +174,7 @@ impl ServerCertVerifier for CaptureVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        crypto::supported_schemes()
     }
 }
 
@@ -266,13 +258,11 @@ fn client_config(
     verifier: Arc<dyn ServerCertVerifier>,
     identity: Option<&crypto::Identity>,
 ) -> Result<quinn::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .context("configuring TLS 1.3")?
-    .dangerous()
-    .with_custom_certificate_verifier(verifier);
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("configuring TLS 1.3")?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
     let mut tls = match identity {
         Some(identity) => builder
             .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
@@ -280,9 +270,7 @@ fn client_config(
         None => builder.with_no_client_auth(),
     };
     tls.alpn_protocols = vec![crate::proto::ALPN.to_vec()];
-    let mut config = quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(tls).context("building the QUIC crypto configuration")?,
-    ));
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto::quic_client_config(tls)?));
     config.transport_config(Arc::new(transport_config(
         Duration::from_secs(IDLE_TIMEOUT_SECS),
         Duration::from_secs(KEEPALIVE_SECS),
@@ -1689,18 +1677,15 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
             true
         }));
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![server_id.cert.clone()], server_id.key.clone_key())
-        .unwrap();
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_id.cert.clone()], server_id.key.clone_key())
+            .unwrap();
         tls.alpn_protocols = vec![crate::proto::ALPN.to_vec()];
-        let config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
+        let config =
+            quinn::ServerConfig::with_crypto(Arc::new(crypto::quic_server_config(tls).unwrap()));
         let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
         let opts = Options {
@@ -1773,18 +1758,15 @@ mod tests {
     async fn a_handshake_the_server_drops_is_reported_as_its_deadline() {
         let server_dir = tempfile::tempdir().unwrap();
         let server_id = test_identity(server_dir.path());
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![server_id.cert.clone()], server_id.key.clone_key())
-        .unwrap();
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(crypto::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![server_id.cert.clone()], server_id.key.clone_key())
+            .unwrap();
         tls.alpn_protocols = vec![crate::proto::ALPN.to_vec()];
-        let config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
+        let config =
+            quinn::ServerConfig::with_crypto(Arc::new(crypto::quic_server_config(tls).unwrap()));
         let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server.local_addr().unwrap();
         let opts = Options {

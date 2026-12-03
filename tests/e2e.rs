@@ -376,18 +376,11 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServer {
         cert: &rustls::pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
+        qsh::crypto::verify_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        qsh::crypto::supported_schemes()
     }
 }
 
@@ -436,9 +429,7 @@ impl rustls::client::danger::ServerCertVerifier for StallingVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        qsh::crypto::supported_schemes()
     }
 }
 
@@ -448,26 +439,22 @@ fn raw_endpoint(
     bind: &str,
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 ) -> quinn::Endpoint {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    qsh::install_crypto_provider();
     let identity =
         qsh::crypto::load_identity(&client_dir.join("id.crt"), &client_dir.join("id.key"))
             .expect("loading the test identity");
 
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
-    .expect("installing the client certificate");
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(qsh::crypto::provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
+        .expect("installing the client certificate");
     tls.alpn_protocols = vec![qsh::proto::ALPN.to_vec()];
 
     let mut endpoint = quinn::Endpoint::client(bind.parse().unwrap()).unwrap();
-    let mut cfg = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
+    let mut cfg = quinn::ClientConfig::new(Arc::new(qsh::crypto::quic_client_config(tls).unwrap()));
     cfg.transport_config(Arc::new(
         qsh::net::transport_config(Duration::from_secs(60), Duration::from_secs(5)).unwrap(),
     ));
