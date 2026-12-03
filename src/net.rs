@@ -10,6 +10,15 @@ use quinn::{IdleTimeout, TransportConfig, VarInt};
 const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 const CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 
+/// How much either end may send before its first acknowledgement.
+///
+/// An ML-DSA-87 certificate is about 7.5 KB and its handshake signature
+/// 4.6 KB, so each side's handshake flight is 12 to 14 KB. QUIC's usual first
+/// window, ten 1200-byte packets (RFC 9002), cuts both flights in two and adds
+/// a round trip on each side; on a slow link that pushes a login past the
+/// server's handshake deadline. 24 packets carries either flight whole.
+const INITIAL_WINDOW: u64 = 24 * 1200;
+
 /// Transport settings shared by both ends.
 ///
 /// # Errors
@@ -30,6 +39,9 @@ pub fn transport_config(idle: Duration, keepalive: Duration) -> Result<Transport
     // single connection can ask for at once.
     tc.max_concurrent_bidi_streams(VarInt::from_u32(8));
     tc.max_concurrent_uni_streams(VarInt::from_u32(0));
+    let mut congestion = quinn::congestion::CubicConfig::default();
+    congestion.initial_window(INITIAL_WINDOW);
+    tc.congestion_controller_factory(std::sync::Arc::new(congestion));
     Ok(tc)
 }
 
