@@ -431,7 +431,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 
 ### AUTH-04 — `--no-shell` allows commands only
 - **Status:** automated · **Priority:** P0 · **Needs:** pty
-- **Expected:** commands run; a login shell is refused with a message.
+- **Expected:** commands run; a login shell is refused with a message. `--command` alone refuses the shell the same way (a shell would run any program); `--command` with `--shell` gives a login shell.
 
 ### AUTH-05 — `--no-exec` allows the shell only
 - **Status:** automated · **Priority:** P0 · **Needs:** pty

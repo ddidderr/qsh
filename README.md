@@ -101,7 +101,7 @@ second — no restart. Useful variations:
 
 ```
 # Status key: admit only this executable (all its options remain available)
-sudo qsh-server authorize status.crt --user monitor --no-shell --command /usr/bin/uptime
+sudo qsh-server authorize status.crt --user monitor --command /usr/bin/uptime
 
 # temporary login: kill this key's remaining session descendants at session end
 sudo qsh-server authorize guest.crt --user guest --kill-session-processes
@@ -242,6 +242,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   session's initial process group. A PTY shell can put a
   foreground job in a different group; that job may survive if it ignores
   the terminal hangup.
+* `--command` turns interactive shells off for the key, since a shell runs
+  any program; `--shell` allows them as well.
 * `--command` filters the executable name, not its arguments, subprocesses,
   filesystem access, or other capabilities. In particular, allowing `rsync`
   does **not** create an rsync-only account: its `-e`/`--rsh` options can run
