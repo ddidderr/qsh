@@ -1,7 +1,7 @@
 //! Identities, fingerprints and the two custom certificate verifiers.
 //!
 //! qsh deliberately does not use a public PKI. Both ends hold a long-lived
-//! self-signed Ed25519 certificate:
+//! self-signed ML-DSA-87 certificate:
 //!
 //! * the client pins the server's public key (`known_hosts`),
 //! * the server authorises individual client public keys and maps them to a
@@ -9,6 +9,18 @@
 //!
 //! Both directions additionally enforce the certificate's validity window, so
 //! an expired certificate stops working on its own.
+//!
+//! Every connection uses exactly one algorithm per job, all post-quantum or
+//! symmetric, and there is no setting that offers anything else:
+//!
+//! * key exchange: ML-KEM-1024,
+//! * signatures (both identities): ML-DSA-87,
+//! * record protection: AES-256-GCM with SHA-384.
+//!
+//! The elliptic curves TLS would otherwise offer (X25519, P-256, Ed25519) are
+//! ones NSA's December 2026 advisory flags, and a hybrid such as
+//! X25519MLKEM768 is only as strong as its ML-KEM half once the curve half is
+//! in doubt. qsh uses the CNSA 2.0 parameter sets instead, alone.
 
 use std::fmt::Debug;
 use std::fs;
@@ -19,9 +31,11 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, KeyProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::SigningKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::*;
@@ -90,7 +104,21 @@ fn parse_exact_certificate(der: &[u8]) -> Result<X509Certificate<'_>> {
     if !trailing.is_empty() {
         bail!("malformed certificate: trailing data after DER certificate");
     }
+    if !holds_ml_dsa_87(&cert) {
+        bail!("the certificate's key is not ML-DSA-87; qsh accepts no other key type");
+    }
     Ok(cert)
+}
+
+/// Whether the certificate's public key is an ML-DSA-87 key (RFC 9881). The
+/// handshake enforces this on its own, through the provider; checking it when
+/// a certificate is loaded turns a later handshake failure into a clear error
+/// at `authorize`, `trust` or start-up.
+fn holds_ml_dsa_87(cert: &X509Certificate<'_>) -> bool {
+    const ID_ML_DSA_87: x509_parser::der_parser::oid::Oid<'static> =
+        x509_parser::der_parser::oid!(2.16.840 .1 .101 .3 .4 .3 .19);
+    let algorithm = &cert.public_key().algorithm;
+    algorithm.algorithm == ID_ML_DSA_87 && algorithm.parameters.is_none()
 }
 
 impl std::fmt::Display for Fingerprint {
@@ -120,7 +148,87 @@ impl Identity {
     }
 }
 
-/// Generate a fresh self-signed Ed25519 identity valid for `days` days.
+/// The one signature scheme qsh signs and accepts.
+const SIGNATURE_SCHEME: SignatureScheme = SignatureScheme::ML_DSA_87;
+
+/// The one signature algorithm qsh verifies, for certificates and handshakes.
+static SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::aws_lc_rs::ML_DSA_87],
+    mapping: &[(SIGNATURE_SCHEME, &[webpki::aws_lc_rs::ML_DSA_87])],
+};
+
+/// The TLS provider both ends use: one key exchange, one cipher suite, one
+/// signature algorithm. Anything a peer offers outside it fails the handshake.
+#[must_use]
+pub fn provider() -> CryptoProvider {
+    let aws = rustls::crypto::aws_lc_rs::default_provider();
+    CryptoProvider {
+        cipher_suites: vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+        signature_verification_algorithms: SIGNATURE_ALGORITHMS,
+        secure_random: aws.secure_random,
+        key_provider: &MlDsa87Only,
+    }
+}
+
+/// QUIC protects its Initial packets with AES-128-GCM under keys derived from
+/// the connection ID the client sends in clear (RFC 9001, section 5.2): that
+/// layer hides nothing from an observer and is not negotiable. The suite is
+/// named here because the provider above deliberately does not offer it for
+/// the connection itself.
+///
+/// # Errors
+/// Fails only if aws-lc-rs stops providing the suite.
+fn quic_initial_suite() -> Result<rustls::quic::Suite> {
+    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .and_then(rustls::Tls13CipherSuite::quic_suite)
+        .ok_or_else(|| anyhow!("the QUIC Initial cipher suite is unavailable"))
+}
+
+/// Wrap a server TLS configuration for QUIC, with the Initial suite above.
+///
+/// # Errors
+/// Fails if the configuration cannot carry QUIC.
+pub fn quic_server_config(
+    tls: rustls::ServerConfig,
+) -> Result<quinn::crypto::rustls::QuicServerConfig> {
+    quinn::crypto::rustls::QuicServerConfig::with_initial(Arc::new(tls), quic_initial_suite()?)
+        .context("building the QUIC crypto configuration")
+}
+
+/// Wrap a client TLS configuration for QUIC, with the Initial suite above.
+///
+/// # Errors
+/// Fails if the configuration cannot carry QUIC.
+pub fn quic_client_config(
+    tls: rustls::ClientConfig,
+) -> Result<quinn::crypto::rustls::QuicClientConfig> {
+    quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls), quic_initial_suite()?)
+        .context("building the QUIC crypto configuration")
+}
+
+/// Loads only ML-DSA-87 private keys, so a key of any other type is refused
+/// when it is loaded rather than used.
+#[derive(Debug)]
+struct MlDsa87Only;
+
+impl KeyProvider for MlDsa87Only {
+    fn load_private_key(
+        &self,
+        key_der: PrivateKeyDer<'static>,
+    ) -> std::result::Result<Arc<dyn SigningKey>, TlsError> {
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)?;
+        if key.choose_scheme(&[SIGNATURE_SCHEME]).is_none() {
+            return Err(TlsError::General(
+                "the private key is not ML-DSA-87; generate a new identity".into(),
+            ));
+        }
+        Ok(key)
+    }
+}
+
+/// Generate a fresh self-signed ML-DSA-87 identity valid for `days` days.
 ///
 /// Returns `(certificate_pem, private_key_pem)`.
 ///
@@ -131,8 +239,8 @@ pub fn generate_identity(
     sans: &[String],
     days: u32,
 ) -> Result<(String, String)> {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
-        .context("generating an Ed25519 key pair")?;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .context("generating an ML-DSA-87 key pair")?;
 
     let mut params =
         rcgen::CertificateParams::new(sans.to_vec()).context("building certificate parameters")?;
@@ -181,7 +289,7 @@ fn generate_within(
 /// Fails if key generation or self-signing fails.
 #[cfg(test)]
 pub(crate) fn generate_identity_outside_validity(expired: bool) -> Result<(String, String)> {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
     let params = rcgen::CertificateParams::new(vec!["qsh-test".to_owned()])?;
     let now = std::time::SystemTime::now();
     let day = std::time::Duration::from_secs(86_400);
@@ -373,13 +481,8 @@ fn write_atomically(path: &Path, contents: &str, mode: u32) -> Result<()> {
 /// # Errors
 /// Fails if the certificate cannot be parsed, has expired, or is not yet valid.
 pub fn check_validity(der: &[u8], now: UnixTime) -> std::result::Result<(), TlsError> {
-    let (trailing, cert) = X509Certificate::from_der(der)
+    let cert = parse_exact_certificate(der)
         .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    if !trailing.is_empty() {
-        return Err(TlsError::InvalidCertificate(
-            rustls::CertificateError::BadEncoding,
-        ));
-    }
     let seconds = i64::try_from(now.as_secs())
         .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
     let now = ASN1Time::from_timestamp(seconds)
@@ -397,23 +500,22 @@ pub fn check_validity(der: &[u8], now: UnixTime) -> std::result::Result<(), TlsE
     Ok(())
 }
 
-fn supported_schemes() -> Vec<SignatureScheme> {
-    rustls::crypto::ring::default_provider()
-        .signature_verification_algorithms
-        .supported_schemes()
+/// The signature schemes a verifier advertises: ML-DSA-87 alone.
+#[must_use]
+pub fn supported_schemes() -> Vec<SignatureScheme> {
+    SIGNATURE_ALGORITHMS.supported_schemes()
 }
 
-fn verify_signature(
+/// Check a TLS 1.3 handshake signature, accepting ML-DSA-87 only.
+///
+/// # Errors
+/// Fails if the scheme is not ML-DSA-87 or the signature does not verify.
+pub fn verify_signature(
     message: &[u8],
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,
 ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-    rustls::crypto::verify_tls13_signature(
-        message,
-        cert,
-        dss,
-        &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-    )
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &SIGNATURE_ALGORITHMS)
 }
 
 /// Client-side verifier: the server's public key must equal the pinned one.
@@ -752,5 +854,211 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let err = load_key(&path).unwrap_err().to_string();
         assert!(err.contains("group/world accessible"), "{err}");
+    }
+
+    /// One algorithm per job, and nothing else to negotiate.
+    #[test]
+    fn the_provider_offers_only_post_quantum_and_aes_256() {
+        let provider = provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [rustls::NamedGroup::MLKEM1024]);
+        let suites: Vec<_> = provider
+            .cipher_suites
+            .iter()
+            .map(rustls::SupportedCipherSuite::suite)
+            .collect();
+        assert_eq!(suites, [rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]);
+        assert_eq!(supported_schemes(), [SignatureScheme::ML_DSA_87]);
+        assert_eq!(
+            provider.signature_verification_algorithms.all.len(),
+            1,
+            "certificates verify with ML-DSA-87 only"
+        );
+    }
+
+    /// An Ed25519 certificate and key, as qsh generated before.
+    fn ed25519_identity() -> Identity {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["qsh".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        Identity {
+            cert: cert.der().clone(),
+            key: PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        }
+    }
+
+    fn ml_dsa_identity() -> Identity {
+        let (cert, key) = generate_identity("test", &["qsh".into()], 30).unwrap();
+        Identity {
+            cert: cert_from_pem(&cert).unwrap(),
+            key: PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn generated_identities_are_ml_dsa_87() {
+        let identity = ml_dsa_identity();
+        let key = provider()
+            .key_provider
+            .load_private_key(identity.key)
+            .unwrap();
+        assert_eq!(
+            key.choose_scheme(&[SIGNATURE_SCHEME]).unwrap().scheme(),
+            SIGNATURE_SCHEME
+        );
+    }
+
+    #[test]
+    fn classical_certificates_and_keys_are_refused_on_load() {
+        let old = ed25519_identity();
+        let pem = ::pem::encode(&::pem::Pem::new("CERTIFICATE", old.cert.to_vec()));
+        let err = format!("{:#}", cert_from_pem(&pem).unwrap_err());
+        assert!(err.contains("not ML-DSA-87"), "{err}");
+        assert!(check_validity(&old.cert, UnixTime::now()).is_err());
+        assert!(provider().key_provider.load_private_key(old.key).is_err());
+    }
+
+    /// Run one QUIC handshake between the two configurations.
+    async fn handshake(
+        server: rustls::ServerConfig,
+        client: rustls::ClientConfig,
+    ) -> (
+        std::result::Result<quinn::Connection, quinn::ConnectionError>,
+        std::result::Result<quinn::Connection, quinn::ConnectionError>,
+    ) {
+        let mut server = server;
+        let mut client = client;
+        server.alpn_protocols = vec![b"qsh-test".to_vec()];
+        client.alpn_protocols = vec![b"qsh-test".to_vec()];
+        let server = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(quic_server_config(server).unwrap())),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quic_client_config(client).unwrap(),
+        )));
+        let connect = endpoint
+            .connect(server.local_addr().unwrap(), "qsh")
+            .unwrap();
+        let accept = async { server.accept().await.unwrap().await };
+        let (client, server) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(connect, accept)
+        })
+        .await
+        .unwrap();
+        (client, server)
+    }
+
+    fn server_config(
+        provider: CryptoProvider,
+        identity: &Identity,
+        client: &Identity,
+    ) -> rustls::ServerConfig {
+        let client = Fingerprint::of_cert(&client.cert).unwrap();
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(AuthorizedClientVerifier::new(Arc::new(move |fp| {
+                *fp == client
+            })))
+            .with_single_cert(vec![identity.cert.clone()], identity.key.clone_key())
+            .unwrap()
+    }
+
+    fn client_config(
+        provider: CryptoProvider,
+        identity: &Identity,
+        server: &Identity,
+    ) -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(PinnedServerVerifier::new(
+                Fingerprint::of_cert(&server.cert).unwrap(),
+            ))
+            .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
+            .unwrap()
+    }
+
+    /// Stock rustls, with everything it would offer but qsh's choices.
+    fn stock_provider() -> CryptoProvider {
+        rustls::crypto::aws_lc_rs::default_provider()
+    }
+
+    #[tokio::test]
+    async fn two_qsh_ends_connect() {
+        let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
+        let (c, s) = handshake(
+            server_config(provider(), &server, &client),
+            client_config(provider(), &client, &server),
+        )
+        .await;
+        c.unwrap();
+        s.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_ml_kem_1024_cannot_connect() {
+        let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
+        // Stock rustls offers X25519MLKEM768, X25519, P-256 and P-384.
+        let mut classical = stock_provider();
+        classical
+            .kx_groups
+            .retain(|group| group.name() != rustls::NamedGroup::MLKEM1024);
+        assert!(!classical.kx_groups.is_empty());
+
+        let (c, s) = handshake(
+            server_config(provider(), &server, &client),
+            client_config(classical.clone(), &client, &server),
+        )
+        .await;
+        assert!(
+            c.is_err() && s.is_err(),
+            "a qsh server accepted {classical:?}"
+        );
+
+        let (c, s) = handshake(
+            server_config(classical, &server, &client),
+            client_config(provider(), &client, &server),
+        )
+        .await;
+        assert!(
+            c.is_err() && s.is_err(),
+            "a qsh client accepted a classical server"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_an_ed25519_key_cannot_connect() {
+        let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
+        let old = ed25519_identity();
+        // Everything else as qsh wants it, so only the key type differs.
+        let ed25519_end = || CryptoProvider {
+            signature_verification_algorithms: stock_provider().signature_verification_algorithms,
+            key_provider: stock_provider().key_provider,
+            ..provider()
+        };
+
+        // An Ed25519 client, even one whose fingerprint the server allows.
+        let (c, s) = handshake(
+            server_config(provider(), &server, &old),
+            client_config(ed25519_end(), &old, &server),
+        )
+        .await;
+        assert!(c.is_err() || s.is_err());
+        assert!(s.is_err(), "a qsh server authenticated an Ed25519 client");
+
+        // An Ed25519 server, even one the client has pinned.
+        let (c, _) = handshake(
+            server_config(ed25519_end(), &old, &client),
+            client_config(provider(), &client, &old),
+        )
+        .await;
+        assert!(c.is_err(), "a qsh client accepted an Ed25519 server");
     }
 }

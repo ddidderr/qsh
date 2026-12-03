@@ -47,5 +47,5 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// Called once at start-up; rustls refuses to build configurations without it.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto::provider().install_default();
 }

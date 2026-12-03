@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use nix::poll::{PollFd, PollFlags, PollTimeout};
-use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -282,7 +281,7 @@ fn server_config(
     let verifier = AuthorizedClientVerifier::new(Arc::new(move |fp: &Fingerprint| {
         crate::sync::read(&store).lookup(fp).is_some()
     }));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::crypto::provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("configuring TLS 1.3")?
@@ -291,9 +290,8 @@ fn server_config(
         .context("installing the server certificate")?;
     tls.alpn_protocols = vec![crate::proto::ALPN.to_vec()];
 
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-        QuicServerConfig::try_from(tls).context("building the QUIC crypto configuration")?,
-    ));
+    let mut config =
+        quinn::ServerConfig::with_crypto(Arc::new(crate::crypto::quic_server_config(tls)?));
     config.transport_config(Arc::new(transport_config(
         Duration::from_secs(cfg.idle_timeout_secs),
         Duration::from_secs(cfg.keepalive_secs),

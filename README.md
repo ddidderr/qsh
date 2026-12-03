@@ -37,8 +37,9 @@ Among the Rust QUIC stacks, [quinn](https://github.com/quinn-rs/quinn) is the
 one that fits this program. qsh's entire authentication model is a pair of
 custom rustls certificate verifiers, and quinn accepts a `rustls::ClientConfig`
 and `rustls::ServerConfig` directly, so they drop straight in. It is
-tokio-native, its streams are `AsyncRead`/`AsyncWrite`, and it is pure Rust —
-no C toolchain to cross-compile around.
+tokio-native and its streams are `AsyncRead`/`AsyncWrite`. The cryptography
+underneath is aws-lc-rs, the one rustls provider with ML-KEM and ML-DSA; it
+is C, so building qsh needs a C compiler.
 
 [quiche](https://github.com/cloudflare/quiche) is sans-I/O: you drive the
 socket loop, timers and loss recovery yourself, and it builds against
@@ -206,7 +207,25 @@ Without `GIT_PROTOCOL` on the server, git speaks its original protocol
 ## Security model
 
 There is no password authentication, no PKI, and no CA. Both sides hold a
-long-lived self-signed **Ed25519** certificate.
+long-lived self-signed **ML-DSA-87** certificate.
+
+Every connection uses one fixed set of algorithms, and nothing is negotiable:
+
+| Job | Algorithm |
+|---|---|
+| Key exchange | ML-KEM-1024 |
+| Signatures, both identities | ML-DSA-87 |
+| Encryption | AES-256-GCM (TLS 1.3, SHA-384) |
+| Fingerprints | SHA-256 |
+
+ML-KEM-1024 and ML-DSA-87 are post-quantum, and the CNSA 2.0 parameter sets.
+No elliptic curve is used: NSA's advisory of December 2026 flags every curve
+but P-384 and P-521, and EdDSA, which rules out X25519, P-256 and Ed25519, and
+a hybrid such as X25519MLKEM768 adds nothing once its curve half is in doubt. A peer that
+offers anything else fails the handshake, and a certificate or key of any
+other type is refused when it is loaded. QUIC's Initial packets use
+AES-128-GCM under keys anyone can derive from the packet (RFC 9001); they hide
+nothing and carry no secret, so that is not an exception.
 
 [`THREAT_MODEL.md`](THREAT_MODEL.md) lists the attackers qsh defends
 against, the boundaries it promises, and the trade-offs already decided.
