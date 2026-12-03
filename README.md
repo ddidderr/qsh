@@ -72,7 +72,9 @@ default `/etc/qsh/qsh-server.toml`, and creates `/etc/qsh/authorized/`. It
 prints the host key fingerprint.
 
 Without root, everything moves to `~/.config/qsh-server` and the server can
-only run sessions as the account it runs under.
+only run sessions as the account it runs under. It cannot bind the default
+port either: give it one from 1024 up with `listen` or `--listen`, and
+clients the same with `-p`.
 
 `serve` runs in the foreground; stop it with Ctrl-C. It ignores SIGHUP, so
 closing the terminal leaves it running, holding the port, with nowhere to log.
@@ -99,7 +101,7 @@ second — no restart. Useful variations:
 
 ```
 # Status key: admit only this executable (all its options remain available)
-sudo qsh-server authorize status.crt --user monitor --no-shell --command /usr/bin/uptime
+sudo qsh-server authorize status.crt --user monitor --command /usr/bin/uptime
 
 # temporary login: kill this key's remaining session descendants at session end
 sudo qsh-server authorize guest.crt --user guest --kill-session-processes
@@ -112,7 +114,7 @@ sudo qsh-server revoke alice-laptop
 
 ```
 qsh server
-The authenticity of host 'server:2222' cannot be established.
+The authenticity of host 'server:303' cannot be established.
 Key fingerprint is sha256:1f0c….
 Are you sure you want to continue connecting (yes/no)? yes
 ```
@@ -122,7 +124,7 @@ The fingerprint is stored in `~/.config/qsh/known_hosts`. To skip the prompt
 printed:
 
 ```
-qsh known-hosts add server:2222 sha256:1f0c…
+qsh known-hosts add server:303 sha256:1f0c…
 ```
 
 ## rsync
@@ -194,7 +196,7 @@ exec qsh "${args[@]}" sh -c "$1"
 ```
 export GIT_SSH_COMMAND=qsh-git GIT_SSH_VARIANT=ssh
 git clone server:repo.git
-git clone ssh://server:2222/srv/repo.git
+git clone ssh://server:303/srv/repo.git
 ```
 
 `GIT_SSH_VARIANT=ssh` makes git pass the port of an `ssh://` URL as `-p`.
@@ -240,6 +242,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   session's initial process group. A PTY shell can put a
   foreground job in a different group; that job may survive if it ignores
   the terminal hangup.
+* `--command` turns interactive shells off for the key, since a shell runs
+  any program; `--shell` allows them as well.
 * `--command` filters the executable name, not its arguments, subprocesses,
   filesystem access, or other capabilities. In particular, allowing `rsync`
   does **not** create an rsync-only account: its `-e`/`--rsh` options can run
@@ -312,6 +316,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   Within the handshake budget, no single source address may hold more than 4
   slots at once, which is what keeps one address from filling the pool and
   locking out everyone else — separate budgets alone would not do that.
+  Over IPv6 the whole /64 counts as one source address: a single IPv6 host
+  can use every address in its /64.
   After authentication, one client key may hold at most 32 established
   connections, leaving room for other authorized keys.
   Independently, at most 128 sessions in total and 32 per key can be preparing,
@@ -319,6 +325,10 @@ against, the boundaries it promises, and the trade-offs already decided.
   child, I/O tasks, and cleanup have ended; reconnecting does not reset it.
   Excess streams are reset promptly. Output queues hold at most eight 64 KiB
   chunks per session, with separate QUIC transport buffers.
+  Memory has a ceiling, not a quota: QUIC may hold up to 8 MiB of unread
+  input per session and 32 MiB of unacknowledged output per connection. At
+  the limits above that is about 1.3 GiB for one key and about 9 GiB for the
+  whole server.
   Over-limit connections are dropped silently rather than answered, and
   failures before authentication are counted and reported in batches rather
   than logged one line per attempt.
@@ -339,8 +349,8 @@ against, the boundaries it promises, and the trade-offs already decided.
   distributed flood from many addresses — for that, put the port behind
   whatever the host already uses for the rest of its services.
 
-  Clients behind one NAT address share that address's 4 handshake slots. An
-  attempt over the limit gets no answer, and the client sends it again on
+  Clients behind one NAT address, or in one IPv6 /64, share 4 handshake
+  slots. An attempt over the limit gets no answer, and the client sends it again on
   QUIC's retransmission timer, about 1, 3 and 7 seconds after the first. So
   when many clients behind one address connect at the same moment over a WAN
   path, about four get in per retry: of 32 at once, about 16 log in, and a
@@ -361,6 +371,13 @@ against, the boundaries it promises, and the trade-offs already decided.
   `COLORTERM`, `LC_*` and `QSH_*` survive; `PATH` is fixed by the server. The
   remote process gets a fresh session (`setsid`) and, when root, a full
   privilege drop of real, effective and saved IDs, verified before `exec`.
+  It also gets a kernel session keyring of its own, as `pam_keyinit` gives an
+  sshd session: sessions hold neither the daemon's keyring nor each other's.
+  A session is refused if the kernel will not create one, except where there
+  are no keyrings to share: a kernel built without them, or a container whose
+  seccomp profile blocks `keyctl` (Docker's default).
+  The home directory is entered after the drop, as the account: a home it may
+  not enter refuses the session.
   The supplementary groups are resolved *before* the fork: looking them up
   afterwards would mean calling NSS in a forked child, which is not
   async-signal-safe and deadlocks under LDAP or SSSD.
@@ -391,10 +408,16 @@ helpers, or Windows support.
 `/etc/qsh/qsh-server.toml`:
 
 ```toml
-listen = "0.0.0.0:2222"     # QUIC is UDP; this does not collide with sshd
+listen = "[::]:303"         # UDP; every IPv4 and IPv6 address
 idle_timeout_secs = 60      # also how quickly a killed client is cleaned up
 keepalive_secs = 15
 ```
+
+`[::]` is one socket for both address families; on a kernel without IPv6 it
+is IPv4 alone. `0.0.0.0` is IPv4 only. The port is below 1024 so that only
+root can bind it. On a port from 1024 up, any local user can take the
+server's place whenever the daemon is down: a client that has pinned the host
+key refuses the impostor, a client connecting for the first time cannot tell.
 
 An absent default configuration file uses the built-in defaults. An explicitly
 selected `qsh-server serve --config FILE` must exist and be readable and valid;
@@ -459,7 +482,7 @@ qsh [options] [user@]host [command [args...]]
 
 | Option | Meaning |
 |---|---|
-| `-p, --port PORT` | UDP port, default 2222 |
+| `-p, --port PORT` | UDP port, default 303 |
 | `-l USER` | Log in as USER; must match what the server authorized |
 | `-i, --identity DIR` | Directory holding `id.crt`/`id.key` |
 | `-t` / `-T` | Force / forbid a remote terminal |
@@ -474,7 +497,7 @@ qsh [options] [user@]host [command [args...]]
 Subcommands: `qsh keygen`, `qsh fingerprint`, `qsh known-hosts list|add|remove`.
 
 Options go before the host: everything after it is the remote command, so
-`qsh host ls -l` runs `ls -l` and `qsh host -p 2222 true` runs `-p` remotely.
+`qsh host ls -l` runs `ls -l` and `qsh host -p 303 true` runs `-p` remotely.
 There is no ssh-style `-o`, `-v`, `-C`, `-a` or `-x`; each is an unknown option
 like any other. Choose the host-key policy with `--accept-new` or
 `--refuse-new`.
@@ -587,7 +610,7 @@ five starts within ten seconds, a `systemctl restart` included, and the unit
 stays failed. The repository ships this unit, with comments and a few more
 settings, as `contrib/qsh-server.service`.
 
-Open the port with `ufw allow 2222/udp` (or the nftables equivalent) — UDP,
+Open the port with `ufw allow 303/udp` (or the nftables equivalent) — UDP,
 not TCP. This is the single most common reason a first connection times out.
 
 qsh-server has nothing to reload, so the unit has no `ExecReload=` and

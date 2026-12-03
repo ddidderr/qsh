@@ -87,10 +87,23 @@ def test_revoke_cuts_off_new_and_running_sessions(make_client, server):
 def test_no_shell_allows_commands_only(make_client, server):
     limited = make_client("alice", authorize_as="alice", options=("--no-shell",))
     assert limited.run("server", "true").rc == 0
-    term = Terminal(limited, "server")
+    # `--command` implies `--no-shell`: a shell would run any program.
+    filtered = make_client("alice", authorize_as="alice", options=("--command", "/usr/bin/uptime"))
+    for client in (limited, filtered):
+        term = Terminal(client, "server")
+        try:
+            term.expect(r"shell")  # the refusal names what was refused
+            assert term.wait_exit() != 0
+        finally:
+            term.close()
+    # Unless the administrator asks for both.
+    both = make_client("alice", authorize_as="alice", options=("--command", "/usr/bin/uptime", "--shell"))
+    term = Terminal(both, "server")
     try:
-        term.expect(r"shell")  # the refusal names what was refused
-        assert term.wait_exit() != 0
+        term.set_prompt()
+        assert term.command("id -un").strip() == "alice"
+        term.sendline("exit")
+        assert term.wait_exit() == 0
     finally:
         term.close()
 

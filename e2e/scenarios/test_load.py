@@ -144,7 +144,7 @@ def test_a_crowd_behind_one_address_gets_in_four_at_a_time(connect_timeout, make
     status 255, whatever --connect-timeout says.
     """
     crowd = make_client("alice", authorize_as="alice")
-    link = make_link("server:2222", delay_ms=CROWD_DELAY_MS)
+    link = make_link("server:303", delay_ms=CROWD_DELAY_MS)
     crowd.pin(link.host, server.fp, port=link.port)
     options = ("--connect-timeout", str(connect_timeout))
     since = server.cursor()
@@ -238,7 +238,7 @@ def test_throughput_on_a_long_fat_path_beats_the_default_window(direction, alice
     load does to the rate. "down" goes through the server's output queue,
     "up" through the remote process's stdin.
     """
-    link = make_link("server:2222", delay_ms=LONG_FAT_DELAY_MS)
+    link = make_link("server:303", delay_ms=LONG_FAT_DELAY_MS)
     alice.pin(link.host, server.fp, port=link.port)
     total = seq_bytes(LONG_FAT_COUNT)
     want = alice.shell(f"seq 1 {LONG_FAT_COUNT} | sha256sum").stdout.split()[0]

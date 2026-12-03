@@ -10,8 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{load_cert, write_public, Fingerprint};
 
-/// Default UDP port. QUIC is UDP, so this does not collide with sshd.
-pub const DEFAULT_PORT: u16 = 2222;
+/// Default UDP port.
+///
+/// Below 1024, so that only root can bind it: on a higher port any local user
+/// could take the server's place whenever the daemon is not running. No
+/// service is registered on 303, for UDP or TCP, and it lies below the range
+/// from which RPC programs pick reserved ports at random (`bindresvport`, 512
+/// and up).
+pub const DEFAULT_PORT: u16 = 303;
 
 /// Environment variables a client may ask the server to set. Anything else is
 /// dropped, so a client cannot smuggle in `LD_PRELOAD` or `PATH`.
@@ -125,7 +131,8 @@ impl ServerPaths {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
-    /// Address to listen on, e.g. `0.0.0.0:2222` or `[::]:2222`.
+    /// Address to listen on. `[::]:303`, the default, is every IPv4 and IPv6
+    /// address; `0.0.0.0:303` is IPv4 alone.
     #[serde(default = "default_listen")]
     pub listen: String,
     /// Drop a connection after this many seconds without traffic.
@@ -138,7 +145,7 @@ pub struct ServerConfig {
 }
 
 fn default_listen() -> String {
-    format!("0.0.0.0:{DEFAULT_PORT}")
+    format!("[::]:{DEFAULT_PORT}")
 }
 fn default_idle() -> u64 {
     // Four missed keep-alives. This is also the backstop that reclaims a
@@ -1332,7 +1339,7 @@ mod tests {
     #[test]
     fn server_config_defaults_apply_to_missing_file() {
         let cfg = ServerConfig::load(Path::new("/nonexistent/qsh-server.toml")).unwrap();
-        assert_eq!(cfg.listen, format!("0.0.0.0:{DEFAULT_PORT}"));
+        assert_eq!(cfg.listen, format!("[::]:{DEFAULT_PORT}"));
         assert!(cfg.listen_addr().is_ok());
     }
 

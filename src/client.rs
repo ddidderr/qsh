@@ -472,7 +472,7 @@ fn before_start(conn: &quinn::Connection, opts: &Options, error: anyhow::Error) 
 ///
 /// Returning only the first result would make a perfectly reachable host fail
 /// on resolver order alone — `localhost` yielding `::1` first while the server
-/// listens on `0.0.0.0` is the everyday case.
+/// listens on `0.0.0.0` only is the everyday case.
 fn resolve(host: &str, port: u16, family: AddressFamily) -> Result<Vec<SocketAddr>> {
     let host = HostName::parse(host)?;
     let mut addrs: Vec<SocketAddr> = (host.as_str(), port)

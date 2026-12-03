@@ -18,7 +18,7 @@ path whose MTU shrank on one leg. The size limit drops silently, the way a
 router that sends no ICMP "fragmentation needed" does, and it counts UDP
 payload bytes, the size QUIC calls a datagram.
 
-    netsim serve --name lossy --listen 4433 --target server:2222 --loss 0.05
+    netsim serve --name lossy --listen 4433 --target server:303 --loss 0.05
     netsim ctl --name lossy set delay_ms=80 jitter_ms=20 reorder=0.02
     netsim ctl --name lossy blackhole on
     netsim ctl --name lossy blackhole on --direction up

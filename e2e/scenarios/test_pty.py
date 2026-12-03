@@ -191,7 +191,7 @@ def test_a_resize_during_session_setup_is_not_lost(alice, server, make_link, ter
     it, and its reply is still 1.5 s from the client: the resize lands in the
     gap the client used to drop.
     """
-    link = make_link("server:2222", delay_ms=1500)
+    link = make_link("server:303", delay_ms=1500)
     alice.pin(link.host, server.fp, port=link.port)
     since = server.cursor()
     term = Terminal(
@@ -227,7 +227,7 @@ def test_a_signal_from_outside_still_restores_the_terminal(alice, signal):
 @pytest.mark.plan("PTY-16")
 def test_tilde_dot_returns_promptly_over_a_long_round_trip(alice, server, make_link, terminals):
     """`~.` and a normal exit do not wait out QUIC's draining period."""
-    link = make_link("server:2222", delay_ms=300)
+    link = make_link("server:303", delay_ms=300)
     alice.pin(link.host, server.fp, port=link.port)
     term = Terminal(alice, "netsim", options=("-p", str(link.port)), timeout=30)
     terminals.append(term)

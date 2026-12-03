@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 from .env import CommandFailed, Node, Result
 
-PORT = 2222
+PORT = 303
 
 # `qsh-server authorize` and `revoke` take effect at the server's next
 # once-a-second reload; revocation also needs the next policy check. The

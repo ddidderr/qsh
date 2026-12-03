@@ -66,16 +66,21 @@ pub struct PtyMaster {
 /// # Errors
 /// Fails if no PTY can be allocated or the master cannot be registered with
 /// the async reactor.
+#[allow(
+    unsafe_code,
+    reason = "tokio's AsyncFd registration is an unsafe function"
+)]
 pub fn open(size: PtySize) -> Result<(PtyMaster, OwnedFd)> {
     let (master, slave) = open_pair().context("allocating a pseudo terminal")?;
     set_size(master.as_raw_fd(), size).context("setting the PTY size")?;
     set_nonblocking(&master).context("making the PTY master non-blocking")?;
-    Ok((
-        PtyMaster {
-            inner: AsyncFd::new(master).context("registering the PTY with the reactor")?,
-        },
-        slave,
-    ))
+    // SAFETY: `master` is an `OwnedFd`: open, and closed only when dropped.
+    // `PtyMaster` keeps it private inside the `AsyncFd` and never takes it
+    // out or replaces it, so the registered descriptor stays the same one.
+    let inner = unsafe { AsyncFd::register(master) }
+        .map_err(std::io::Error::from)
+        .context("registering the PTY with the reactor")?;
+    Ok((PtyMaster { inner }, slave))
 }
 
 /// Hand a session's terminal to the account that will use it, as login and

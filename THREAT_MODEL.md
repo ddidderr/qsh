@@ -20,13 +20,15 @@ Boundaries qsh must hold:
 - They cannot authenticate, open a session stream, or reach any code that
   parses a session request.
 - They cannot hold server resources beyond the pre-authentication budgets:
-  32 handshakes in flight, at most 4 from one source address, a 5 s
-  handshake deadline, QUIC address validation (retry) before work is done.
+  32 handshakes in flight, at most 4 from one source, a 5 s handshake
+  deadline, QUIC address validation (retry) before work is done. One source
+  is an IPv4 address or an IPv6 /64, which is what a single IPv6 host has.
 - They cannot make the server write one log line per attempt. Failures are
   counted and reported in batches.
 
-Not promised: surviving a distributed flood from many addresses. That is the
-host firewall's job, as the README states.
+Not promised: surviving a distributed flood from many addresses, or from one
+IPv6 allocation wider than a /64. That is the host firewall's job, as the
+README states.
 
 ### 2. On-path network attacker
 
@@ -49,10 +51,10 @@ Boundaries:
 
 - It runs only as the mapped account, with that account's supplementary
   groups, and with no daemon privileges. That means no leftover real, saved,
-  or effective IDs, inheritable or ambient capabilities, file descriptors, or
-  environment beyond the allowlist. A non-root daemon can serve only its own
-  account and keeps the groups it started with; the README documents that
-  deployment's limits.
+  or effective IDs, inheritable or ambient capabilities, file descriptors,
+  session keyring, or environment beyond the allowlist. A non-root daemon can
+  serve only its own account and keeps the groups it started with; the README
+  documents that deployment's limits.
 - Policy is enforced for every session: `allow_shell`, `allow_exec`, the
   `argv[0]` filter (exact match, never basename), expiry, and revocation.
   Revocation and expiry also end existing connections within about two
@@ -103,6 +105,13 @@ Boundaries:
   authorization reload or the management commands.
 - They cannot reach another account's session PTY or pipes. Descriptors are
   close-on-exec.
+- They cannot answer clients in the server's place. The default port is below
+  1024, which only root may bind, and the default listener holds it for IPv4
+  and IPv6 alike.
+
+Not promised: the same for an operator-chosen port from 1024 up, which any
+account may bind while the daemon is down. Pinned clients still refuse the
+impostor.
 
 ### 5. Local unprivileged user on the client host
 

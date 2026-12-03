@@ -53,7 +53,8 @@ def test_the_shipped_unit_runs_the_server(server):
         "KillMode": "control-group",
         "Restart": "on-failure",
     }
-    assert "listening on 0.0.0.0:2222" in server.journal()
+    # `[::]`, the default, is both families; a kernel without IPv6 has only IPv4.
+    assert re.search(r"listening on (\[::\]|0\.0\.0\.0):303 ", server.journal())
 
 
 @pytest.mark.plan("OPS-03")
@@ -111,7 +112,7 @@ def test_a_crashed_daemon_is_restarted_and_its_sessions_cleaned(alice_fast, fast
 def test_the_configured_listen_address_is_used(alice_fast, fast_server):
     conf = "/etc/qsh/qsh-server.toml"
     original = fast_server.node.read(conf)
-    fast_server.node.write(conf, original.replace(b"0.0.0.0:2222", b"0.0.0.0:2400"))
+    fast_server.node.write(conf, original.replace(b"0.0.0.0:303", b"0.0.0.0:2400"))
     try:
         fast_server.node.run(["systemctl", "restart", fast_server.unit], check=True)
         fast_server.wait_listening(port=2400)
@@ -200,7 +201,7 @@ def test_rotating_the_host_key_is_refused_until_repinned(alice_fast, fast_server
         assert "known-hosts" in r.stderr and "remove" in r.stderr, r.describe()
     finally:
         # Later scenarios use alice's pin for server2: re-pin even on failure.
-        alice_fast.subcommand("known-hosts", "remove", "server2:2222", check=False)
+        alice_fast.subcommand("known-hosts", "remove", "server2:303", check=False)
         alice_fast.pin("server2", new_fp)
     assert alice_fast.run("server2", "true").rc == 0
 
@@ -785,7 +786,7 @@ def test_the_readme_unit_waits_for_a_late_listen_address(make_client, fast_serve
     try:
         node.write(path, readme_unit())
         node.run(["systemctl", "daemon-reload"], check=True)
-        # The shipped unit holds 0.0.0.0:2222, which the new address's port would collide with.
+        # The shipped unit holds 0.0.0.0:303, which the new address's port would collide with.
         fast_server.stop()
         seen = serve_on_a_late_address(readme, address, prefix, restarts=2)
         print(
@@ -1056,7 +1057,7 @@ class UdpCapture:
 def test_a_wildcard_listener_answers_from_the_address_dialed(make_client, fast_server, env):
     """server2 gains a second address; replies leave from whichever one the client used.
 
-    The daemon listens on 0.0.0.0:2222, so the kernel would pick the source
+    The daemon listens on 0.0.0.0:303, so the kernel would pick the source
     of an unconnected reply by route: the primary address. A QUIC client
     drops datagrams from an address it did not dial, so a reply from the
     wrong one would never connect. quinn learns each datagram's destination

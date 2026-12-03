@@ -304,7 +304,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 ### XFER-12 — git over qsh through a `sh -c` wrapper
 - **Status:** automated · **Priority:** P2 · **Needs:** —
 - **Why:** git passes its remote command as one shell string (`git-upload-pack '/path'`), which qsh does not split. The README documents a wrapper that runs that string with `sh -c` and drops the `-o SendEnv=GIT_PROTOCOL` git adds for `GIT_SSH_VARIANT=ssh`, since qsh has no `-o`.
-- **Expected:** with the README's wrapper and `GIT_SSH_VARIANT=ssh`, clone (`server:repo.git`, relative to the remote home), push, clone of an `ssh://server:2222/...` URL and fetch all work. Found F20.
+- **Expected:** with the README's wrapper and `GIT_SSH_VARIANT=ssh`, clone (`server:repo.git`, relative to the remote home), push, clone of an `ssh://server:303/...` URL and fetch all work. Found F20.
 
 ### XFER-13 — rsync under a `--kill-session-processes` key
 - **Status:** automated · **Priority:** P2 · **Needs:** cgroup-v2
@@ -368,8 +368,8 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 
 ### NET-12 — IPv6
 - **Status:** blocked · **Priority:** P2 · **Needs:** ipv6
-- **Why:** the compose network has no IPv6 (it needs `enable_ipv6` and a ULA subnet, and the development host's kernel has no IPv6 at all), and the server listens on `0.0.0.0` by default.
-- **Expected:** with an IPv6 network and the server on `[::]:2222`, `-6` connects.
+- **Why:** the compose network has no IPv6 (it needs `enable_ipv6` and a ULA subnet, and the development host's kernel has no IPv6 at all), so the default `[::]:303` binds `0.0.0.0` there.
+- **Expected:** with an IPv6 network and the default `listen`, `-6` connects.
 
 ### NET-13 — Handshakes over a very lossy link vs the 5 s handshake deadline
 - **Status:** automated · **Priority:** P2 · **Needs:** netsim
@@ -411,7 +411,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 
 ### NET-15 — A dual-stack listen address
 - **Status:** blocked · **Priority:** P2 · **Needs:** ipv6
-- **Why:** the reference host kernel has no IPv6. Expected: `listen = "[::]:2222"` serves `-4` and `-6`.
+- **Why:** the reference host kernel has no IPv6. Expected: `listen = "[::]:303"`, the default, serves `-4` and `-6` from one socket whatever the `bindv6only` sysctl says, logs an IPv4 peer as `a.b.c.d`, not `::ffff:a.b.c.d`, and leaves neither family's side of the port free for another process.
 
 ## AUTH — authorization and policy
 
@@ -431,7 +431,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 
 ### AUTH-04 — `--no-shell` allows commands only
 - **Status:** automated · **Priority:** P0 · **Needs:** pty
-- **Expected:** commands run; a login shell is refused with a message.
+- **Expected:** commands run; a login shell is refused with a message. `--command` alone refuses the shell the same way (a shell would run any program); `--command` with `--shell` gives a login shell.
 
 ### AUTH-05 — `--no-exec` allows the shell only
 - **Status:** automated · **Priority:** P0 · **Needs:** pty
@@ -507,7 +507,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 - **Expected:**
   - erin's key logs in: `id` prints `uid=3001(erin) gid=3001(erin) groups=3001(erin),3100(dir-ops)`, and HOME, USER and SHELL come from the directory. alice's session has alice, project and dir-dev. A `memberUid` added with `ldapmodify` shows in erin's next session. The daemon's PID never changes.
   - Outage, 40 sessions at once on erin's key: 8 are refused at once, ending within 10 s of the launch with 255 and "key connection limit reached" (measured 1.2 s). The other 32 wait in preparation, then fail with 126 and ``qsh: looking up user `erin`: ENOENT: No such file or directory`` (glibc's report of an unavailable NSS source, not "no such local user"), all within the NSS module's 60 s read timeout plus 15 s. Measured: 20 to 35 s. The journal says ``session from … ended: looking up user `erin` ``. Meanwhile a key mapped to root logs in within 5 s (measured 0.2 s). Root's preparation makes no lookup that reaches the directory: it is in /etc/passwd, and needing no identity switch it has no group lookup (`prepare_identity`, src/child.rs). So this shows that the stuck lookups leave the async workers free, not that other local accounts are unaffected (they are not; see below). Once the directory answers again (nslcd retries it within about 10 s), 32 sessions on erin's key run at once: the failures gave the whole budget back.
-  - `systemctl stop` with 16 sessions waiting on erin's lookup (queued behind nslcd's threads, they would fail about 30 s later): the clients hear "server shutting down" at once (255), and the stop finishes within 10 s, as in OPS-04 (measured: 1.3–1.4 s; 0.3 s with no directory). At exit the daemon waits at most 1 s for blocking work (`BLOCKING_GRACE` in src/bin/qsh-server.rs): a stuck preparation holds no lock and has started no child, and the bound still gives the runtime's workers time to drop every session, which kills its job. Found F31: dropping the runtime waited for every blocking task, so the process stayed until the last lookup had returned, 27 to 30 s. systemd logged "Deactivated successfully" 6 ms after nslcd failed the last lookup, and until then nothing listened on 2222, so a restart during an outage locked out every key, root included.
+  - `systemctl stop` with 16 sessions waiting on erin's lookup (queued behind nslcd's threads, they would fail about 30 s later): the clients hear "server shutting down" at once (255), and the stop finishes within 10 s, as in OPS-04 (measured: 1.3–1.4 s; 0.3 s with no directory). At exit the daemon waits at most 1 s for blocking work (`BLOCKING_GRACE` in src/bin/qsh-server.rs): a stuck preparation holds no lock and has started no child, and the bound still gives the runtime's workers time to drop every session, which kills its job. Found F31: dropping the runtime waited for every blocking task, so the process stayed until the last lookup had returned, 27 to 30 s. systemd logged "Deactivated successfully" 6 ms after nslcd failed the last lookup, and until then nothing listened on 303, so a restart during an outage locked out every key, root included.
   - Measured, not asserted (NSS, not qsh): during the outage a session of the local alice waited 36 s behind the queued lookups and started without dir-dev, because glibc's `getgrouplist` skips a source that does not answer. While the directory is silent, `journalctl -u` on server also waits out an LDAP lookup, of the systemd-coredump account.
 
 ## LIFE — process lifecycle
@@ -570,7 +570,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 
 ### OPS-02 — The shipped unit runs the server
 - **Status:** automated · **Priority:** P0 · **Needs:** —
-- **Expected:** active, `User=root`, `Delegate=yes`, `KillMode=control-group`, `Restart=on-failure`; journal says `listening on 0.0.0.0:2222`.
+- **Expected:** active, `User=root`, `Delegate=yes`, `KillMode=control-group`, `Restart=on-failure`; journal says `listening on [::]:303`, or `0.0.0.0:303` on a kernel without IPv6.
 
 ### OPS-03 — Logins are logged with peer, key and account
 - **Status:** automated · **Priority:** P1 · **Needs:** —
@@ -635,7 +635,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 ### OPS-18 — A wildcard listen address on a host with a secondary address
 - **Status:** automated · **Priority:** P2 · **Needs:** server2
 - **Why:** on an unconnected socket bound to `0.0.0.0` the kernel picks a reply's source address by route, which is the primary address; a QUIC client drops datagrams from an address it did not dial.
-- **Steps:** add a secondary address from the subnet to server2's `eth0` (the daemon listens on `0.0.0.0:2222`); run a session to the secondary address and one to the primary, while an AF_PACKET socket on client1 records each datagram's addresses.
+- **Steps:** add a secondary address from the subnet to server2's `eth0` (the daemon listens on `0.0.0.0:303`); run a session to the secondary address and one to the primary, while an AF_PACKET socket on client1 records each datagram's addresses.
 - **Expected:** both sessions work; every datagram to a client port comes from the address that port dialed (quinn reads each datagram's destination address and answers from it). A wildcard UDP server that does not do this answers from the primary address, which the capture shows and a connected socket never receives.
 
 ## SEC — threat-model boundaries
@@ -757,11 +757,11 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 
 ### CLI-03 — `known-hosts` add, list, remove, with normalization
 - **Status:** automated · **Priority:** P1 · **Needs:** —
-- **Expected:** a pin added as `SERVER:2222` serves `server` under `--refuse-new`; after `remove` the connection is refused.
+- **Expected:** a pin added as `SERVER:303` serves `server` under `--refuse-new`; after `remove` the connection is refused.
 
 ### CLI-04 — Adding a pin replaces the old one and fails closed
 - **Status:** automated · **Priority:** P1 · **Needs:** server2
-- **Expected:** `known-hosts add` for an equivalent spelling (`SERVER:2222`) replaces the existing pin under the canonical name, as `list` shows; a connection to the real server then refuses its key. (Whether `add` should refuse to replace silently is an open item.)
+- **Expected:** `known-hosts add` for an equivalent spelling (`SERVER:303`) replaces the existing pin under the canonical name, as `list` shows; a connection to the real server then refuses its key. (Whether `add` should refuse to replace silently is an open item.)
 
 ### CLI-05 — `-q` silences qsh's own messages
 - **Status:** automated · **Priority:** P2 · **Needs:** —
@@ -774,7 +774,7 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 ### CLI-07 — Divergences from OpenSSH that scripts may hit
 - **Status:** automated · **Priority:** P2 · **Needs:** —
 - **Why:** qsh is not an ssh clone and takes no ssh options for compatibility (decided 2026-10-17; README). It used to accept every `-o` and honour only `StrictHostKeyChecking=…` in the `=` spelling, so `UserKnownHostsFile=/dev/null`, `ConnectTimeout`, `BatchMode`, `User`, `Port` and `-o 'Key Value'` were silently ignored, as were `-v`, `-C`, `-a` and `-x`. Found F23.
-- **Expected:** any `-o`, attached or separate, and `-v`, `-C`, `-a`, `-x` fail with status 255 and `unknown option: …` before contacting the host, pinning nothing; `--accept-new`/`--refuse-new` are the host-key policy. Everything after the host is the remote command: `qsh server echo -p 2222 -o x` prints `-p 2222 -o x`, and `-p 2222`, `-l alice`, `-t`, `-n`, `-o BatchMode=yes` or `--` before `true` after the host give 127 naming the word, before anything runs, unlike ssh (README client reference). Tools that hand ssh its options (`scp -O -S`, Ansible's ssh connection, git with `GIT_SSH_VARIANT=ssh`) need a wrapper, as the README's git section shows.
+- **Expected:** any `-o`, attached or separate, and `-v`, `-C`, `-a`, `-x` fail with status 255 and `unknown option: …` before contacting the host, pinning nothing; `--accept-new`/`--refuse-new` are the host-key policy. Everything after the host is the remote command: `qsh server echo -p 303 -o x` prints `-p 303 -o x`, and `-p 303`, `-l alice`, `-t`, `-n`, `-o BatchMode=yes` or `--` before `true` after the host give 127 naming the word, before anything runs, unlike ssh (README client reference). Tools that hand ssh its options (`scp -O -S`, Ansible's ssh connection, git with `GIT_SSH_VARIANT=ssh`) need a wrapper, as the README's git section shows.
 
 ---
 
@@ -831,9 +831,6 @@ are not security findings under THREAT_MODEL.md.
   idle traffic.
 - **Idle detection takes the idle timeout plus up to one keep-alive** (60–75 s
   by default), not exactly the idle timeout the README states.
-- **A home directory root cannot enter** (NFS `root_squash`): the server
-  changes directory before dropping privileges, so every session for that
-  user fails.
 - **`known-hosts add` overwrites an existing, different pin silently**, and
   `authorize` accepts certificates outside their validity window.
 - **The "QUIC needs UDP" hint is unreachable**: it needs quinn's 60 s

@@ -81,9 +81,13 @@ struct Authorize {
     /// Short name for the entry (default: the certificate's file stem).
     #[arg(long)]
     name: Option<String>,
-    /// Refuse interactive shells for this key.
-    #[arg(long)]
+    /// Refuse interactive shells for this key. `--command` implies it.
+    #[arg(long, conflicts_with = "shell")]
     no_shell: bool,
+    /// Allow interactive shells for a key that `--command` restricts. A shell
+    /// runs any program, so the filter then applies to remote commands only.
+    #[arg(long)]
+    shell: bool,
     /// Refuse remote command execution for this key.
     #[arg(long)]
     no_exec: bool,
@@ -250,9 +254,24 @@ fn keygen(paths: &ServerPaths, args: Keygen) -> Result<()> {
     Ok(())
 }
 
+/// Whether the key may open an interactive shell.
+///
+/// `--command` names the programs a key may run, and a shell runs any
+/// program. So a filter turns the shell off, and `--shell` is the explicit
+/// way to have both: an administrator who forgets a flag ends with the
+/// narrower key, not with a filter that filters nothing.
+fn allow_shell(args: &Authorize) -> bool {
+    if args.commands.is_empty() {
+        !args.no_shell
+    } else {
+        args.shell
+    }
+}
+
 fn authorize(paths: &ServerPaths, args: Authorize) -> Result<()> {
     let cert = crypto::load_cert(&args.certificate)?;
     let fp = Fingerprint::of_cert(&cert)?;
+    let allow_shell = allow_shell(&args);
 
     // Fail early rather than at first login.
     let target = qsh::child::resolve_user(&args.user)?;
@@ -294,7 +313,7 @@ fn authorize(paths: &ServerPaths, args: Authorize) -> Result<()> {
 
     let meta = AuthMeta {
         user: args.user.clone(),
-        allow_shell: !args.no_shell,
+        allow_shell,
         allow_exec: !args.no_exec,
         allowed_commands: args.commands.clone(),
         key_fingerprint: Some(fp.to_string()),
@@ -356,6 +375,9 @@ fn authorize(paths: &ServerPaths, args: Authorize) -> Result<()> {
     }
     if !meta.allow_shell {
         println!("Interactive shells are refused for this key.");
+        if !args.no_shell {
+            println!("  `--command` implies that; pass `--shell` to allow them as well.");
+        }
     }
     if !meta.allow_exec {
         println!("Remote commands are refused for this key.");
@@ -571,12 +593,34 @@ mod tests {
             .name
     }
 
+    /// `--command` without `--no-shell` left the shell on, so the filter
+    /// restricted nothing (security review 2026-12-02, hardening idea 3).
+    #[test]
+    fn a_command_filter_turns_the_shell_off_unless_asked_for() {
+        let parse = |flags: &[&str]| {
+            let mut argv = vec!["qsh-server", "authorize", "id.crt", "--user", "alice"];
+            argv.extend_from_slice(flags);
+            let Command::Authorize(parsed) = Cli::try_parse_from(argv)?.command else {
+                unreachable!("the arguments name the authorize command");
+            };
+            Ok::<_, clap::Error>(allow_shell(&parsed))
+        };
+        assert!(parse(&[]).unwrap());
+        assert!(!parse(&["--no-shell"]).unwrap());
+        assert!(!parse(&["--command", "/usr/bin/uptime"]).unwrap());
+        assert!(!parse(&["--command", "/usr/bin/uptime", "--no-shell"]).unwrap());
+        assert!(parse(&["--command", "/usr/bin/uptime", "--shell"]).unwrap());
+        assert!(parse(&["--shell"]).unwrap());
+        assert!(parse(&["--shell", "--no-shell"]).is_err());
+    }
+
     fn authorize_args(certificate: &Path, name: &str, force: bool) -> Authorize {
         Authorize {
             certificate: certificate.to_path_buf(),
             user: current_user_name(),
             name: Some(name.to_owned()),
             no_shell: false,
+            shell: false,
             no_exec: false,
             commands: Vec::new(),
             expires_in_days: None,
@@ -618,6 +662,7 @@ mod tests {
                 user: user.clone(),
                 name: Some("client".into()),
                 no_shell: false,
+                shell: false,
                 no_exec: false,
                 commands: Vec::new(),
                 expires_in_days: None,

@@ -247,8 +247,9 @@ pub(crate) fn spawn_prepared(
             (Command::new(&shell), OsString::from(format!("-{base}")))
         };
 
-    // The working directory is set in the pre-exec hook, after the inherited
-    // descriptors are gone: like exec, chdir can block on a slow filesystem.
+    // The working directory is set in the pre-exec hook: as the account, and
+    // after the inherited descriptors are gone, because chdir, like exec, can
+    // block on a slow filesystem.
     cmd.env_clear()
         .env("PATH", DEFAULT_PATH)
         .env("HOME", &home)
@@ -322,7 +323,7 @@ pub(crate) fn spawn_prepared(
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _guard = pty::spawn_lock()?;
         cmd.spawn()
-            .map_err(|error| spawn_error(error, program.as_deref(), &shell, &home))?
+            .map_err(|error| spawn_error(error, program.as_deref(), &shell))?
     };
     drop(status_write);
     let io = if let Some(master) = master {
@@ -339,7 +340,6 @@ pub(crate) fn spawn_prepared(
         status: status_read,
         program,
         shell,
-        home,
     };
     Ok((Spawned { child, io }, exec))
 }
@@ -351,7 +351,6 @@ pub(crate) struct PendingExec {
     status: OwnedFd,
     program: Option<String>,
     shell: PathBuf,
-    home: PathBuf,
 }
 
 impl PendingExec {
@@ -364,12 +363,7 @@ impl PendingExec {
         match read_exec_status(self.status)? {
             None => Ok(()),
             // The child has exited; tokio reaps it once its handle is dropped.
-            Some(error) => Err(spawn_error(
-                error,
-                self.program.as_deref(),
-                &self.shell,
-                &self.home,
-            )),
+            Some(error) => Err(spawn_error(error, self.program.as_deref(), &self.shell)),
         }
     }
 }
@@ -466,11 +460,16 @@ impl ChildExec {
             if self.controlling_terminal && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::chdir(self.program.home.as_ptr()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
         }
         drop_privileges(self.switch, &self.groups, self.uid, self.gid)?;
+        // After the drop: the walk to the home directory must be checked
+        // against the account's rights, not the daemon's.
+        // SAFETY: an async-signal-safe syscall on a NUL-terminated path.
+        if unsafe { libc::chdir(self.program.home.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // After the drop, so the new keyring belongs to the session's account.
+        join_new_session_keyring()?;
         self.program.exec()
     }
 }
@@ -665,53 +664,101 @@ fn clear_inheritable_capabilities() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Give the session a kernel session keyring of its own.
+///
+/// A session keyring survives fork, the identity change and exec, and whoever
+/// holds one has possessor rights on the keys in it, whatever their UID.
+/// Without this every session would hold the daemon's keyring: each account
+/// could read what another stored there, and what the daemon's own login left
+/// in it. PAM's `pam_keyinit` does this for sshd; qsh uses no PAM.
+///
+/// A failure refuses the session, a full key quota included: the account fills
+/// its own quota, so carrying on would let it keep the shared keyring.
+///
+/// Two environments have nothing to share, and the session carries on: a
+/// kernel built without keyrings (`ENOSYS`), and a sandbox whose syscall
+/// filter denies `keyctl` altogether, as Docker's default seccomp profile does.
+/// That shows as `EPERM`, which the kernel itself never returns for this call,
+/// and is confirmed with a second, read-only `keyctl`. The filter belongs to
+/// the daemon's environment and is in place before the session's account runs
+/// anything, so a client cannot bring this case about.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(
+    unsafe_code,
+    reason = "keyctl is an async-signal-safe pre-exec syscall"
+)]
+fn join_new_session_keyring() -> std::io::Result<()> {
+    // SAFETY: a null name asks for a new anonymous keyring; no memory is
+    // passed to the kernel.
+    let joined = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            libc::c_long::from(libc::KEYCTL_JOIN_SESSION_KEYRING),
+            std::ptr::null::<libc::c_char>(),
+        )
+    };
+    if joined >= 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOSYS) => Ok(()),
+        Some(libc::EPERM) if keyctl_is_filtered() => Ok(()),
+        _ => Err(error),
+    }
+}
+
+/// Whether a syscall filter denies even a `keyctl` that only asks for the
+/// session keyring's ID, without creating one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(
+    unsafe_code,
+    reason = "keyctl is an async-signal-safe pre-exec syscall"
+)]
+fn keyctl_is_filtered() -> bool {
+    // SAFETY: integer arguments only.
+    let id = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            libc::c_long::from(libc::KEYCTL_GET_KEYRING_ID),
+            libc::c_long::from(libc::KEY_SPEC_SESSION_KEYRING),
+            libc::c_long::from(0_i32),
+        )
+    };
+    id < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "same pre-exec contract on every Unix platform"
+)]
+fn join_new_session_keyring() -> std::io::Result<()> {
+    Ok(())
+}
+
 /// exec found no file to run: the program itself, or the interpreter or loader
 /// it names. A shell reports 127 for both.
+///
+/// The server does not look which of the two it was. It would look as the
+/// daemon, at a path the client chose, and so tell the client whether a file
+/// exists that the session's account may not see.
 #[derive(Debug)]
-pub struct ProgramNotFound {
-    /// The program exists, so what is missing is what it needs to run.
-    exists: bool,
-}
+pub struct ProgramNotFound;
 
 impl std::fmt::Display for ProgramNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The wording bash uses for each case.
-        f.write_str(if self.exists {
-            "cannot execute: required file not found"
-        } else {
-            "command not found"
-        })
+        f.write_str("command not found (or the interpreter or loader it names)")
     }
 }
 
-fn spawn_error(
-    error: std::io::Error,
-    program: Option<&str>,
-    shell: &Path,
-    home: &Path,
-) -> anyhow::Error {
+fn spawn_error(error: std::io::Error, program: Option<&str>, shell: &Path) -> anyhow::Error {
     let not_found = error.kind() == std::io::ErrorKind::NotFound;
-    let described = describe(program, shell);
-    let program = program.map_or(shell, Path::new);
-    let error = anyhow::Error::new(error).context(described);
+    let error = anyhow::Error::new(error).context(describe(program, shell));
     if not_found {
-        error.context(ProgramNotFound {
-            exists: program_exists(program, home),
-        })
+        error.context(ProgramNotFound)
     } else {
         error
-    }
-}
-
-/// Whether `program` exists where exec looks for it: relative to the session's
-/// home when it names a path, otherwise in the fixed `PATH`.
-fn program_exists(program: &Path, home: &Path) -> bool {
-    if program.components().count() > 1 {
-        home.join(program).exists()
-    } else {
-        DEFAULT_PATH
-            .split(':')
-            .any(|dir| Path::new(dir).join(program).exists())
     }
 }
 
@@ -937,7 +984,7 @@ mod tests {
         };
         assert!(!refused.is::<ProgramNotFound>(), "{refused:#}");
         // A script whose interpreter is missing: still 127, as from a shell,
-        // but not described as a missing command.
+        // and the same message, so the server need not look at the file.
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("orphan.sh");
         std::fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
@@ -947,7 +994,16 @@ mod tests {
             panic!("a script without an interpreter ran");
         };
         assert!(orphan.is::<ProgramNotFound>(), "{orphan:#}");
-        assert!(format!("{orphan:#}").contains("required file not found"));
+        assert_eq!(
+            orphan
+                .downcast_ref::<ProgramNotFound>()
+                .unwrap()
+                .to_string(),
+            missing
+                .downcast_ref::<ProgramNotFound>()
+                .unwrap()
+                .to_string()
+        );
     }
 
     #[tokio::test]
@@ -994,6 +1050,140 @@ mod tests {
         assert!(!out.lines().any(|line| line.starts_with("LD_PRELOAD=")));
         assert!(!out.lines().any(|line| line.starts_with("TERM=")));
         assert!(out.lines().any(|line| line == "LC_ALL=C"));
+    }
+
+    /// Every session held the daemon's session keyring, so one account could
+    /// read the keys another had stored in it (threat model, actor 3: "It
+    /// runs only as the mapped account ... with no daemon privileges").
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code, reason = "keyctl and add_key have no safe wrapper")]
+    #[tokio::test]
+    async fn sessions_do_not_share_the_servers_session_keyring() {
+        // Permissions for the possessor alone. `/proc/keys` then lists the
+        // key only to a process that holds the keyring it is in: not to
+        // another process of the same user, and not to root.
+        const POSSESSOR_ONLY: libc::c_long = 0x3f00_0000;
+        let keys_seen_by = |output: &[u8]| String::from_utf8_lossy(output).into_owned();
+
+        // This thread stands in for the daemon: a session keyring of its own,
+        // as a service manager or a login gives it, holding one key.
+        // SAFETY: a null name asks for a new anonymous keyring.
+        let joined = unsafe {
+            libc::syscall(
+                libc::SYS_keyctl,
+                libc::c_long::from(libc::KEYCTL_JOIN_SESSION_KEYRING),
+                std::ptr::null::<libc::c_char>(),
+            )
+        };
+        if joined < 0 {
+            eprintln!(
+                "skipping: no kernel keyrings here: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let description = format!("qsh-test-{}-{nanos}", std::process::id());
+        let c_description = CString::new(description.as_str()).unwrap();
+        let payload = b"secret";
+        // SAFETY: NUL-terminated type and description, and a payload with
+        // its length.
+        let key = unsafe {
+            libc::syscall(
+                libc::SYS_add_key,
+                c"user".as_ptr(),
+                c_description.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                libc::c_long::from(libc::KEY_SPEC_SESSION_KEYRING),
+            )
+        };
+        assert!(key > 0, "add_key: {}", std::io::Error::last_os_error());
+        // SAFETY: integer arguments only.
+        let restricted = unsafe {
+            libc::syscall(
+                libc::SYS_keyctl,
+                libc::c_long::from(libc::KEYCTL_SETPERM),
+                key,
+                POSSESSOR_ONLY,
+            )
+        };
+        assert_eq!(restricted, 0, "{}", std::io::Error::last_os_error());
+
+        // The control: an ordinary child keeps the keyring and sees the key,
+        // so its absence below means something.
+        let inherited = std::process::Command::new("cat")
+            .arg("/proc/keys")
+            .output()
+            .unwrap();
+        assert!(
+            keys_seen_by(&inherited.stdout).contains(&description),
+            "a child that inherits the keyring should see its key"
+        );
+
+        let user = current_user().unwrap();
+        for pty in [false, true] {
+            let mut sp = spawn(&user, &request(&["cat", "/proc/keys"], pty)).unwrap();
+            let mut out = Vec::new();
+            match &mut sp.io {
+                ChildIo::Pty(master) => master.read_to_end(&mut out).await.unwrap(),
+                ChildIo::Pipes { stdout, .. } => stdout.read_to_end(&mut out).await.unwrap(),
+            };
+            assert!(sp.child.wait().await.unwrap().success());
+            assert!(
+                !keys_seen_by(&out).contains(&description),
+                "a session must not hold the server's session keyring"
+            );
+        }
+    }
+
+    /// The home directory was entered before the privilege drop, so root
+    /// walked the path and a session could start inside a directory its
+    /// account may not reach (threat model, actor 3: "with no daemon
+    /// privileges"). Needs root: `just test-root` runs it.
+    #[tokio::test]
+    async fn home_directory_is_entered_as_the_account() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        let home = private.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(dir.path(), 0o755);
+        set_mode(&home, 0o755);
+        let mut user = resolve_user("nobody").unwrap();
+        user.dir.clone_from(&home);
+
+        // Only root may pass `private`, so the account has no way in.
+        set_mode(&private, 0o700);
+        let Err(error) = spawn(&user, &request(&["pwd"], false)) else {
+            panic!("the session started in a directory its account cannot enter")
+        };
+        let denied = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+        assert!(denied, "{error:#}");
+
+        // The control: once the account may walk the path, it starts there.
+        set_mode(&private, 0o755);
+        let mut sp = spawn(&user, &request(&["pwd"], false)).unwrap();
+        let ChildIo::Pipes { stdout, .. } = &mut sp.io else {
+            panic!("expected pipes");
+        };
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).await.unwrap();
+        assert!(sp.child.wait().await.unwrap().success());
+        assert_eq!(Path::new(out.trim_end()), home.canonicalize().unwrap());
     }
 
     #[tokio::test]

@@ -362,7 +362,7 @@ def test_ctrl_c_ends_a_command_whose_path_has_gone_dark(alice_fast, fast_server,
     user out, where the idle timeout alone would take 8 s on server2 and
     60 s on a default server. ssh exits on the first INT.
     """
-    link = make_link("server2:2222")
+    link = make_link("server2:303")
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     marker = "7373.25"
     argv = alice_fast.argv(link.host, "sleep", marker, port=link.port)
@@ -445,7 +445,7 @@ def test_an_rsync_retried_at_once_meets_the_old_receivers_cleanup(alice_fast, fa
     """
     name = unique("retry")
     local, remote = f"/home/alice/{name}-local", f"/home/alice/{name}-remote"
-    link = make_link("server2:2222")
+    link = make_link("server2:303")
     alice_fast.pin(link.host, fast_server.fp, port=link.port)
     qsh = f"{alice_fast.qsh_command} -p {link.port}"
     # The first run passes --bwlimit to its receiver, which tells it apart.

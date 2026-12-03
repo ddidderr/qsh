@@ -89,12 +89,13 @@ const MAX_PROGRAM_LEN: usize = 4096;
 /// lock out the people with keys.
 const MAX_HANDSHAKES: usize = 32;
 
-/// Handshakes in flight from any single address.
+/// Handshakes in flight from any single source: an IPv4 address or an IPv6
+/// /64 ([`handshake_source`]).
 ///
 /// The global budget alone is not fairness: one reachable source can hold all
 /// of it for the length of the handshake deadline, over and over, and no new
 /// client gets in — even though established sessions are unaffected. Capping
-/// each address leaves room for at least `MAX_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE`
+/// each source leaves room for at least `MAX_HANDSHAKES / MAX_HANDSHAKES_PER_SOURCE`
 /// distinct clients to be starting at once.
 const MAX_HANDSHAKES_PER_SOURCE: usize = 4;
 
@@ -152,9 +153,7 @@ pub async fn serve(
         Some(a) => a,
         None => cfg.listen_addr()?,
     };
-    let endpoint =
-        quinn::Endpoint::server(server_config(&identity, cfg, Arc::clone(&store))?, addr)
-            .with_context(|| format!("binding UDP {addr}"))?;
+    let endpoint = open_endpoint(addr, server_config(&identity, cfg, Arc::clone(&store))?)?;
 
     eprintln!(
         "qsh-server: listening on {} ({} authorized client(s))",
@@ -203,11 +202,10 @@ pub async fn serve(
 
         // Over any of the limits: drop it silently. Refusing would send a
         // packet per attempt, which is a reflection lever of its own.
-        let source = incoming.remote_address().ip();
         let (Ok(permit), Ok(handshake_permit), Some(source_slot)) = (
             Arc::clone(&connections).try_acquire_owned(),
             Arc::clone(&handshakes).try_acquire_owned(),
-            per_source.try_acquire(source),
+            per_source.try_acquire(incoming.remote_address().ip()),
         ) else {
             counters
                 .rejected
@@ -326,11 +324,71 @@ fn record_connection_outcome(
     }
 }
 
-/// Counts handshakes in flight per source address.
+/// Open the QUIC endpoint on `addr`.
+fn open_endpoint(addr: SocketAddr, config: quinn::ServerConfig) -> Result<quinn::Endpoint> {
+    bind_listener(addr)
+        .and_then(|socket| {
+            quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+        })
+        .map_err(|error| {
+            let unprivileged = error.kind() == std::io::ErrorKind::PermissionDenied
+                && (1..1024).contains(&addr.port());
+            let error = anyhow::Error::new(error).context(format!("binding UDP {addr}"));
+            if unprivileged {
+                error.context(
+                    "ports below 1024 need root: give `listen` or `--listen` a port from 1024 up",
+                )
+            } else {
+                error
+            }
+        })
+}
+
+/// Bind the listening socket.
+///
+/// `[::]` means every address the host has, of both families: one socket that
+/// takes IPv4 as well, whatever the `bindv6only` sysctl says. Left to that
+/// sysctl, or bound to `0.0.0.0` alone, the other family's side of the port
+/// would stay free for someone else to take, and the qsh client tries IPv6
+/// first. A kernel without IPv6 has only IPv4 addresses, and there the same
+/// setting binds `0.0.0.0`: nobody can take an IPv6 port that does not exist.
+fn bind_listener(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    if !matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.is_unspecified()) {
+        return std::net::UdpSocket::bind(addr);
+    }
+    let socket = match socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) {
+        Ok(socket) => socket,
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
+            return std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
+        }
+        Err(error) => return Err(error),
+    };
+    socket.set_only_v6(false)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// The peer's address as people write it. An IPv4 client of the dual-stack
+/// listener arrives as `::ffff:a.b.c.d`; logs and messages name `a.b.c.d`.
+fn peer_address(conn: &quinn::Connection) -> SocketAddr {
+    let address = conn.remote_address();
+    SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
+/// Counts handshakes in flight per source ([`handshake_source`]).
 ///
 /// Deliberately not a rate limiter: nothing is remembered once an attempt
 /// finishes, so there is no table to grow and nothing to expire. It only stops
-/// one address from occupying the whole handshake budget at any instant.
+/// one source from occupying the whole handshake budget at any instant.
 #[derive(Debug, Default)]
 struct PerSourceHandshakes {
     in_flight: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
@@ -342,8 +400,29 @@ struct SourceSlot {
     source: std::net::IpAddr,
 }
 
+/// What the handshake cap counts as one source: an IPv4 address, or an IPv6
+/// /64.
+///
+/// A /64 is the smallest network an IPv6 host is normally given, and the host
+/// may use any address in it. Counted by full address, one machine would be
+/// as many sources as it liked, and eight of its addresses would fill the
+/// whole handshake budget.
+///
+/// An IPv4 client reaching a dual-stack socket arrives as `::ffff:a.b.c.d`.
+/// It is counted as its IPv4 address: all of those share one /64.
+fn handshake_source(address: std::net::IpAddr) -> std::net::IpAddr {
+    match address.to_canonical() {
+        std::net::IpAddr::V6(address) => {
+            let network = address.to_bits() & !u128::from(u64::MAX);
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from_bits(network))
+        }
+        v4 @ std::net::IpAddr::V4(_) => v4,
+    }
+}
+
 impl PerSourceHandshakes {
-    fn try_acquire(self: &Arc<Self>, source: std::net::IpAddr) -> Option<SourceSlot> {
+    fn try_acquire(self: &Arc<Self>, address: std::net::IpAddr) -> Option<SourceSlot> {
+        let source = handshake_source(address);
         let mut in_flight = crate::sync::mutex(&self.in_flight);
         let count = in_flight.entry(source).or_insert(0);
         if *count >= MAX_HANDSHAKES_PER_SOURCE {
@@ -553,7 +632,7 @@ async fn handle_connection(
     // The handshake is over; stop occupying that budget.
     drop(handshake_permit);
 
-    let peer = conn.remote_address();
+    let peer = peer_address(&conn);
     let Ok(fingerprint) = peer_key(&conn) else {
         return Ok(Authenticated::No);
     };
@@ -589,7 +668,7 @@ async fn serve_connection_sessions(
     budget: &Arc<SessionBudget>,
     diagnostics: &Diagnostics,
 ) -> Result<()> {
-    let peer = conn.remote_address();
+    let peer = peer_address(conn);
     let mut sessions = JoinSet::new();
     let mut policy_tick = tokio::time::interval(RELOAD_INTERVAL);
     policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1288,7 +1367,7 @@ async fn run_session(
     if let Err(narrowed) = leader_exited {
         control.stop().await;
         if let Some(narrowed) = narrowed {
-            let peer = conn.remote_address();
+            let peer = peer_address(&conn);
             return end_narrowed(
                 &mut guard,
                 &mut child,
@@ -1348,7 +1427,7 @@ async fn run_session(
         Err(narrowed) => {
             control.stop().await;
             if let Some(narrowed) = narrowed {
-                let peer = conn.remote_address();
+                let peer = peer_address(&conn);
                 return end_narrowed(
                     &mut guard,
                     &mut child,
@@ -1456,7 +1535,7 @@ async fn run_session(
                 _ = policy_tick.tick() => match standing(&authorization) {
                     Standing::Allowed | Standing::Withdrawn => {}
                     Standing::Narrowed(narrowed) => {
-                        record_narrowed(diagnostics, conn.remote_address(), &narrowed);
+                        record_narrowed(diagnostics, peer_address(&conn), &narrowed);
                         break false;
                     }
                 },
@@ -2644,6 +2723,42 @@ mod tests {
         drop(rx);
         let pump = spawn_pump(&b"output"[..], tx, Frame::Stdout);
         assert_eq!(pump.task.await.unwrap(), PumpEnd::ClientGone);
+    }
+
+    /// One IPv6 host was as many sources as it had addresses, so eight
+    /// addresses from its /64 filled the handshake budget (threat model,
+    /// actor 1: "at most 4 from one source").
+    #[test]
+    fn an_ipv6_network_is_one_handshake_source() {
+        let limiter = Arc::new(PerSourceHandshakes::default());
+        let address = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+
+        let held: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|host| {
+                limiter
+                    .try_acquire(address(&format!("2001:db8:0:1::{host:x}")))
+                    .expect("within the per-source cap")
+            })
+            .collect();
+        assert!(
+            limiter
+                .try_acquire(address("2001:db8:0:1:ffff:ffff:ffff:ffff"))
+                .is_none(),
+            "another address of the same /64 got past the cap"
+        );
+        let neighbour = limiter.try_acquire(address("2001:db8:0:2::1"));
+        assert!(neighbour.is_some(), "the next /64 is a different source");
+
+        // IPv4 clients of a dual-stack socket all sit in one /64, and must
+        // still be told apart, and counted with their plain IPv4 form.
+        let mapped: Vec<_> = (0..MAX_HANDSHAKES_PER_SOURCE)
+            .map(|_| limiter.try_acquire(address("::ffff:203.0.113.7")).unwrap())
+            .collect();
+        assert!(limiter.try_acquire(address("203.0.113.7")).is_none());
+        assert!(limiter.try_acquire(address("::ffff:203.0.113.8")).is_some());
+
+        drop((held, neighbour, mapped));
+        assert!(crate::sync::mutex(&limiter.in_flight).is_empty());
     }
 
     #[test]
