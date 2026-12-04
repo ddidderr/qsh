@@ -398,7 +398,10 @@ against, the boundaries it promises, and the trade-offs already decided.
   are no keyrings to share: a kernel built without them, or a container whose
   seccomp profile blocks `keyctl` (Docker's default).
   The home directory is entered after the drop, as the account: a home it may
-  not enter refuses the session.
+  not enter refuses the session. One that is not there starts the session in
+  `/`, with `HOME` still naming it, as sshd does. The daemon itself never
+  looks at the path: asked as root, whether it exists is more than the
+  account may know.
   The supplementary groups are resolved *before* the fork: looking them up
   afterwards would mean calling NSS in a forked child, which is not
   async-signal-safe and deadlocks under LDAP or SSSD.

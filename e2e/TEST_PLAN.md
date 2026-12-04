@@ -716,6 +716,13 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 - **Steps:** on server2, with the setting as the container came (0) and then at 1024, which the README's `docker run --sysctl net.ipv4.ip_unprivileged_port_start=1024` gives a container: restart the daemon, read its journal up to `listening on`, stop it, and have bob bind UDP 303.
 - **Expected:** the precondition, that Docker set 0. At 0 the journal says `warning: port 303 is not reserved for root here (net.ipv4.ip_unprivileged_port_start is 0)` before `listening on`, and bob's bind succeeds: the documented non-promise. At 1024 there is no such warning and bob's bind fails with `Permission denied`. The setting and the daemon are put back. Security review 2026-12-03, D4.
 
+### SEC-16 — The daemon does not look for a home with its own rights
+- **Status:** automated · **Priority:** P1 · **Needs:** —
+- **Actor:** 3, authenticated client.
+- **Why:** THREAT_MODEL.md, actor 3: a session runs "with no daemon privileges". The root daemon asked whether the account's home was a directory (`home_of` in `src/child.rs`), following symlinks, and the session showed the answer: refused where there was one the account may not enter, started in `/` where there was none. An account that controls where its home path leads could read off whether a directory exists in a place it cannot see.
+- **Steps:** carol's passwd home is `/home/carol/away`, a symlink of hers; root has `/root/hidden` with a directory and a file in it. carol points the link at the directory, the file and a missing name there, then at a missing name and at a directory she can see herself, and each time runs `pwd; printenv HOME`.
+- **Expected:** the three places below `/root/hidden` are refused alike: the same status and the same `Permission denied`, nothing run. A missing home she can see starts the session in `/` with `HOME` still `/home/carol/away`, as sshd does; a directory she can see is entered. Before the fix the directory was refused and the other two started in `/`. Security review 2026-12-03, S5.
+
 ## LOAD — concurrency and budgets
 
 ### LOAD-01 — Concurrent sessions from two machines

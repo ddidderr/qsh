@@ -71,6 +71,7 @@ test-root:
     sudo -E env "PATH=$PATH" cargo test --locked --lib child::tests::mixed_credentials_cannot_reach_remote_exec
     sudo -E env "PATH=$PATH" cargo test --locked --lib child::tests::sessions_do_not_inherit_service_capabilities
     sudo -E env "PATH=$PATH" cargo test --locked --lib child::tests::home_directory_is_entered_as_the_account
+    sudo -E env "PATH=$PATH" cargo test --locked --lib child::tests::a_home_is_not_looked_for_with_the_daemons_rights
     sudo -E env "PATH=$PATH" systemd-run --scope --quiet --collect --same-dir -p Delegate=yes \
         env QSH_REQUIRE_DELEGATED_CGROUP=1 cargo test --locked --test e2e \
         cgroup_policy_kills_detached_descendants_or_fails_before_exec -- --exact --nocapture
