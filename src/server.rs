@@ -153,10 +153,13 @@ pub async fn serve(
         None => cfg.listen_addr()?,
     };
     let endpoint = open_endpoint(addr, server_config(&identity, cfg, Arc::clone(&store))?)?;
+    let listening = endpoint.local_addr()?;
 
+    if let Some(warning) = shared_port_warning(listening.port(), unprivileged_port_start()) {
+        eprintln!("{warning}");
+    }
     eprintln!(
-        "qsh-server: listening on {} ({} authorized client(s))",
-        endpoint.local_addr()?,
+        "qsh-server: listening on {listening} ({} authorized client(s))",
         crate::sync::read(&store).entries().count()
     );
 
@@ -373,6 +376,35 @@ fn bind_listener(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     socket.set_only_v6(false)?;
     socket.bind(&addr.into())?;
     Ok(socket.into())
+}
+
+/// The lowest port that takes no privilege to bind in this network namespace:
+/// `net.ipv4.ip_unprivileged_port_start`, which covers IPv6 as well. 1024
+/// unless someone changed it, and on a kernel too old to have the setting.
+/// Docker changes it, to 0, in every container with a network namespace of its
+/// own.
+fn unprivileged_port_start() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(1024)
+}
+
+/// What to say at start when the listening port is not root's alone.
+///
+/// Another account on the host must not be able to answer clients in the
+/// server's place (threat model, actor 4). That rests on the kernel refusing
+/// the port to everyone but root, which it does below `unprivileged_from` and
+/// nowhere else. The server cannot fix that from inside, only say so.
+fn shared_port_warning(port: u16, unprivileged_from: u16) -> Option<String> {
+    (port >= unprivileged_from).then(|| {
+        format!(
+            "qsh-server: warning: port {port} is not reserved for root here \
+             (net.ipv4.ip_unprivileged_port_start is {unprivileged_from}): any local account \
+             can bind it while the server is down, and a client connecting for the first time \
+             cannot tell"
+        )
+    })
 }
 
 /// The peer's address as people write it. An IPv4 client of the dual-stack
@@ -2784,6 +2816,29 @@ mod tests {
         // Nothing is remembered once the attempts are over, so there is no
         // table to grow and nothing to expire.
         assert!(crate::sync::mutex(&limiter.in_flight).is_empty());
+    }
+
+    /// Whether a port is root's alone is the kernel's setting, not the number
+    /// 1024: Docker sets it to 0 in a container, and then any account there
+    /// can bind 303 (security review 2026-12-03, D4; threat model, actor 4).
+    #[test]
+    fn a_port_any_account_can_bind_is_named_at_start() {
+        assert_eq!(shared_port_warning(303, 1024), None);
+        assert_eq!(shared_port_warning(1023, 1024), None);
+        for (port, from) in [(303, 0), (303, 303), (1024, 1024), (2222, 1024)] {
+            let warning = shared_port_warning(port, from).unwrap();
+            assert!(
+                warning.contains(&format!("port {port} is not reserved for root"))
+                    && warning.contains(&format!("ip_unprivileged_port_start is {from}")),
+                "{warning}"
+            );
+        }
+        // What this host says, whatever it is, decides for a real port.
+        let from = unprivileged_port_start();
+        assert!(shared_port_warning(from, from).is_some());
+        if let Some(below) = from.checked_sub(1) {
+            assert_eq!(shared_port_warning(below, from), None);
+        }
     }
 
     /// quinn's `bloom` feature made the server hand every peer, key or no

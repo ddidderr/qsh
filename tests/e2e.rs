@@ -866,6 +866,21 @@ fn an_unauthorized_key_is_refused() {
     assert!(!out.status.success());
 }
 
+/// The fixture's port is the kernel's choice, and those are never root's
+/// alone: any account could bind it while the server is down. The server says
+/// so before it says that it listens (security review 2026-12-03, D4).
+#[test]
+fn a_port_any_account_can_bind_is_named_at_start() {
+    let f = Fixture::start(&[]);
+    let log = std::fs::read_to_string(f.tmp.path().join("server.log")).unwrap();
+    let warning = format!(
+        "qsh-server: warning: port {} is not reserved for root here",
+        f.port
+    );
+    let before = log.split("qsh-server: listening on ").next().unwrap();
+    assert!(before.contains(&warning), "{log}");
+}
+
 #[test]
 fn an_invalid_first_frame_cannot_expand_into_a_large_log_line() {
     let f = Fixture::start(&[]);

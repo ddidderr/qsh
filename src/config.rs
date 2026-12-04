@@ -13,10 +13,11 @@ use crate::crypto::{load_cert, write_public, Fingerprint};
 /// Default UDP port.
 ///
 /// Below 1024, so that only root can bind it: on a higher port any local user
-/// could take the server's place whenever the daemon is not running. No
-/// service is registered on 303, for UDP or TCP, and it lies below the range
-/// from which RPC programs pick reserved ports at random (`bindresvport`, 512
-/// and up).
+/// could take the server's place whenever the daemon is not running. (Where
+/// the kernel puts that line elsewhere, as in a Docker container, `serve`
+/// warns.) No service is registered on 303, for UDP or TCP, and it lies below
+/// the range from which RPC programs pick reserved ports at random
+/// (`bindresvport`, 512 and up).
 pub const DEFAULT_PORT: u16 = 303;
 
 /// Environment variables a client may ask the server to set. Anything else is

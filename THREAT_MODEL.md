@@ -114,8 +114,12 @@ Boundaries:
   1024, which only root may bind, and the default listener holds it for IPv4
   and IPv6 alike.
 
-Not promised: the same for an operator-chosen port from 1024 up, which any
-account may bind while the daemon is down. Pinned clients still refuse the
+Not promised: the same for a port that is not root's alone, which any account
+may bind while the daemon is down. That is an operator-chosen port from 1024
+up, and every port where `net.ipv4.ip_unprivileged_port_start` says so: Docker
+sets it to 0 in a container with its own network namespace, unless the
+container is started with `--sysctl net.ipv4.ip_unprivileged_port_start=1024`.
+The server warns at start in both cases. Pinned clients still refuse the
 impostor.
 
 ### 5. Local unprivileged user on the client host

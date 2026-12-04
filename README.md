@@ -440,6 +440,19 @@ root can bind it. On a port from 1024 up, any local user can take the
 server's place whenever the daemon is down: a client that has pinned the host
 key refuses the impostor, a client connecting for the first time cannot tell.
 
+Where "only root" starts is a kernel setting,
+`net.ipv4.ip_unprivileged_port_start`: 1024 unless changed. Docker changes it
+to 0 in every container that has its own network namespace, which is the
+default, so there any account in the container can bind 303 as well. Give the
+container the usual value back:
+
+```
+docker run --sysctl net.ipv4.ip_unprivileged_port_start=1024 …
+```
+
+`qsh-server serve` warns at start when its port is one that any local account
+can bind, whichever of the two is the reason.
+
 An absent default configuration file uses the built-in defaults. An explicitly
 selected `qsh-server serve --config FILE` must exist and be readable and valid;
 otherwise startup fails.
