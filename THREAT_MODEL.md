@@ -21,8 +21,10 @@ Boundaries qsh must hold:
   parses a session request.
 - They cannot hold server resources beyond the pre-authentication budgets:
   32 handshakes in flight, at most 4 from one source, a 5 s handshake
-  deadline, QUIC address validation (retry) before work is done. One source
-  is an IPv4 address or an IPv6 /64, which is what a single IPv6 host has.
+  deadline, QUIC address validation (retry) before work is done, on every
+  connection: the server issues no token that lets a later one skip it. One
+  source is an IPv4 address or an IPv6 /64, which is what a single IPv6 host
+  has.
 - They cannot make the server write one log line per attempt. Failures are
   counted and reported in batches.
 

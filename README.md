@@ -328,10 +328,12 @@ against, the boundaries it promises, and the trade-offs already decided.
   cleanup cannot run; the supplied systemd unit's `KillMode=control-group`
   supplies the crash boundary.
 * Work is bounded before anyone has authenticated: peers must complete a QUIC
-  retry to prove their address, a handshake has 5 seconds to finish, and a
-  session stream has 10 seconds to say what it wants. Handshakes in flight
-  (32) are budgeted separately from established connections (256), so
-  half-open attempts cannot eat the budget that established sessions run on.
+  retry to prove their address, on every connection (the server issues no
+  tokens that would let a later one skip it), a handshake has 5 seconds to
+  finish, and a session stream has 10 seconds to say what it wants.
+  Handshakes in flight (32) are budgeted separately from established
+  connections (256), so half-open attempts cannot eat the budget that
+  established sessions run on.
   Within the handshake budget, no single source address may hold more than 4
   slots at once, which is what keeps one address from filling the pool and
   locking out everyone else — separate budgets alone would not do that.

@@ -2785,4 +2785,80 @@ mod tests {
         // table to grow and nothing to expire.
         assert!(crate::sync::mutex(&limiter.in_flight).is_empty());
     }
+
+    /// quinn's `bloom` feature made the server hand every peer, key or no
+    /// key, tokens (`NEW_TOKEN`) with which later first packets counted as
+    /// coming from a proven address. A forged packet carrying one held a
+    /// handshake slot of that address and had the whole handshake flight sent
+    /// there (security review 2026-12-03, S4; threat model, actor 1: "address
+    /// validation (retry) before work is done").
+    #[tokio::test]
+    async fn a_returning_address_proves_itself_again() {
+        use rustls::pki_types::pem::PemObject as _;
+
+        let (cert, key) = crypto::generate_identity("server", &["server".into()], 30).unwrap();
+        let identity = crypto::Identity {
+            cert: crypto::cert_from_pem(&cert).unwrap(),
+            key: rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        };
+        let store = Arc::new(RwLock::new(AuthStore::default()));
+        let server = quinn::Endpoint::server(
+            server_config(&identity, &ServerConfig::default(), store).unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let address = server.local_addr().unwrap();
+
+        // A peer without a key, on one endpoint: quinn keeps the tokens a
+        // server sends there and presents one on the next connection.
+        let pin = crypto::PinnedServerVerifier::new(identity.fingerprint().unwrap());
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(crypto::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(pin)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![crate::proto::ALPN.to_vec()];
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            crypto::quic_client_config(tls).unwrap(),
+        )));
+
+        let attempts = async {
+            for attempt in 1..=2 {
+                let connecting = client.connect(address, "qsh").unwrap();
+                let serving = async {
+                    let mut retries = 0;
+                    let proven = loop {
+                        let incoming = server.accept().await.unwrap();
+                        if incoming.remote_address_validated() {
+                            break incoming;
+                        }
+                        retries += 1;
+                        incoming.retry().unwrap();
+                    };
+                    assert!(
+                        retries > 0,
+                        "attempt {attempt} was taken as proven on its first packet"
+                    );
+                    // The handshake fails: the peer has no certificate. What
+                    // the server sends with its own flight has gone out.
+                    assert!(proven.await.is_err());
+                };
+                let (connected, ()) = tokio::join!(connecting, serving);
+                // The client's side of the handshake ends first, so it holds
+                // a connection until the server's refusal arrives.
+                let connection = connected.unwrap();
+                connection.closed().await;
+                assert_eq!(
+                    connection.stats().frame_rx.new_token,
+                    0,
+                    "attempt {attempt}: the server handed out address-validation tokens"
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), attempts)
+            .await
+            .unwrap();
+    }
 }
