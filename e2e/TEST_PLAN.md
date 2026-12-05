@@ -178,6 +178,12 @@ fails until the mark is removed, so a fix cannot go unnoticed.
 - **Why:** qsh/1 carries arguments as text; file names in other encodings exist, and rsync passes them on its command line unless given `-s`.
 - **Expected:** status 255 and a message saying the argument is not valid UTF-8 (with the `-s` hint), never a panic. Found F18.
 
+### EXEC-24 — A signal before the server's answer is not lost
+- **Status:** automated · **Priority:** P1 · **Needs:** netsim
+- **Why:** qsh caught signals only from the server's answer to its request on (`FatalSignals::install` in `src/client.rs`). The remote command starts before that answer is back, so a signal in between took its default action: qsh died without closing the connection, a signal meant for the command (EXEC-22) was lost, and the command ran on until the server's idle timeout (LIFE-10). On a fast network the gap is microseconds wide; a loaded machine hit it in a cargo test.
+- **Steps:** through a netsim link with 1.5 s each way, so that the command runs for 1.5 s before qsh has the answer: start `qsh netsim sh -c …` with a trap for INT, or `qsh netsim sleep …`; as soon as the command runs on the server, send qsh INT, or USR1.
+- **Expected:** INT waits for the answer and goes to the command first thing: the trap runs and its status, 7, becomes qsh's. USR1, which is not relayed, ends qsh with 138 after it has closed the connection, and the command is gone within 10 s of that, against an idle timeout of 60 s. Before the fix qsh died of the signal in both cases and the command ran on.
+
 ## PTY — interactive sessions
 
 ### PTY-01 — A login shell on a real terminal

@@ -3247,6 +3247,181 @@ fn forced_pty_with_piped_stdin_relays_sigint() {
     );
 }
 
+/// A client whose request a server played by the test has received and not
+/// yet answered. A real server answers within microseconds, and in that time
+/// the remote command may already be running.
+struct UnansweredRequest {
+    client: Child,
+    connection: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    _endpoint: quinn::Endpoint,
+    _tmp: tempfile::TempDir,
+}
+
+impl UnansweredRequest {
+    async fn of(command: &[&str]) -> Self {
+        use rustls::pki_types::pem::PemObject as _;
+
+        qsh::install_crypto_provider();
+        let tmp = tempfile::tempdir().unwrap();
+        let client_dir = tmp.path().join("client");
+        run(
+            CLIENT_BIN,
+            &["keygen", "--identity", client_dir.to_str().unwrap()],
+        );
+        let (cert, key) = qsh::crypto::generate_identity("server", &["server".into()], 30).unwrap();
+        let any_key = qsh::crypto::AuthorizedClientVerifier::new(Arc::new(|_| true));
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(Arc::new(qsh::crypto::provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_client_cert_verifier(any_key)
+                .with_single_cert(
+                    vec![qsh::crypto::cert_from_pem(&cert).unwrap()],
+                    rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+                )
+                .unwrap();
+        tls.alpn_protocols = vec![qsh::proto::ALPN.to_vec()];
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(
+                qsh::crypto::quic_server_config(tls).unwrap(),
+            )),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+
+        let client = Command::new(CLIENT_BIN)
+            .args(["-i", client_dir.to_str().unwrap(), "-p"])
+            .arg(endpoint.local_addr().unwrap().port().to_string())
+            .args(["--accept-new", "-q", "127.0.0.1"])
+            .args(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let session = async {
+            loop {
+                // The client's first connection only asks for the host key,
+                // and presents no key of its own.
+                let Ok(connection) = endpoint.accept().await.unwrap().await else {
+                    continue;
+                };
+                if let Ok((send, recv)) = connection.accept_bi().await {
+                    break (connection, send, recv);
+                }
+            }
+        };
+        let (connection, send, mut recv) = tokio::time::timeout(Duration::from_secs(20), session)
+            .await
+            .expect("the client did not open a session");
+        let request = qsh::proto::read_frame(&mut recv).await.unwrap();
+        assert!(
+            matches!(request, Some(qsh::proto::Frame::Request(_))),
+            "{request:?}"
+        );
+        Self {
+            client,
+            connection,
+            send,
+            recv,
+            _endpoint: endpoint,
+            _tmp: tmp,
+        }
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.client.id() as i32), signal)
+            .unwrap();
+    }
+
+    /// The client's exit status.
+    async fn client_status(self) -> Option<i32> {
+        let client = self.client;
+        tokio::task::spawn_blocking(move || wait_with_deadline(client, Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the client did not exit")
+            .status
+            .code()
+    }
+}
+
+/// qsh caught signals only from the server's reply on. One that arrived
+/// after the request had gone out took its default action: it ended qsh
+/// without a word to the server, so a signal meant for the remote command
+/// was lost and the command ran on until the server's idle timeout. On a
+/// busy machine `forced_pty_with_piped_stdin_relays_sigint` hit that window.
+#[test]
+fn a_signal_before_the_servers_reply_reaches_the_remote_command() {
+    use qsh::proto::Frame;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut pending = UnansweredRequest::of(&["sleep", "60"]).await;
+        pending.signal(nix::sys::signal::Signal::SIGINT);
+        // Time for the signal to end the client, if that is what it does.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            pending.client.try_wait().unwrap().is_none(),
+            "a signal for the remote command ended qsh before the server's reply"
+        );
+
+        qsh::proto::write_frame(&mut pending.send, &Frame::Started)
+            .await
+            .unwrap();
+        let relayed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match qsh::proto::read_frame(&mut pending.recv).await.unwrap() {
+                    Some(Frame::Signal(name)) => break name,
+                    Some(Frame::StdinEof) => {}
+                    other => panic!("expected the signal, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the signal was not relayed once the session had started");
+        assert_eq!(relayed, "INT");
+
+        // The command's answer to the signal becomes qsh's status.
+        let trapped = qsh::proto::ExitStatus {
+            code: 42,
+            signal: None,
+        };
+        qsh::proto::write_frame(&mut pending.send, &Frame::Exit(trapped))
+            .await
+            .unwrap();
+        assert_eq!(pending.client_status().await, Some(42));
+    });
+}
+
+/// The other kind of signal, one that ends qsh: before the server's reply
+/// it must end qsh as it does after it, by closing the connection, so that
+/// the server ends the remote command now and not at its idle timeout.
+#[test]
+fn a_signal_that_ends_qsh_before_the_servers_reply_closes_the_connection() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pending = UnansweredRequest::of(&["sleep", "60"]).await;
+        pending.signal(nix::sys::signal::Signal::SIGUSR1);
+        let closed = tokio::time::timeout(Duration::from_secs(5), pending.connection.closed())
+            .await
+            .expect("the server was not told that the client had gone");
+        assert!(
+            matches!(closed, quinn::ConnectionError::ApplicationClosed(_)),
+            "{closed}"
+        );
+        assert_eq!(pending.client_status().await, Some(128 + libc::SIGUSR1));
+    });
+}
+
 #[test]
 fn forced_pty_with_piped_stdin_uses_the_output_terminal_size() {
     let f = Fixture::start(&[]);

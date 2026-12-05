@@ -562,31 +562,56 @@ async fn session(conn: &quinn::Connection, opts: &Options) -> Result<i32> {
     }
 
     let sent_size = pty_req.as_ref().map(|p| p.size);
+    let terminal = use_pty && !opts.no_stdin && std::io::stdin().is_terminal();
+    // Catch the signals before the request leaves. From then on the remote
+    // command may be running, and a signal that still took its default
+    // action would end qsh without a word to the server: a signal meant for
+    // the command would be lost, and the command would run on until the
+    // server's idle timeout.
+    //
+    // Tokio installs a process-wide signal disposition that is not restored
+    // when a Signal stream is dropped. Keep this watcher for the process
+    // lifetime so an embedding process still terminates on a later signal.
+    let (to_session, caught) = mpsc::channel(1);
+    let (raw_mode, saved_terminal) = oneshot::channel();
+    tokio::spawn(FatalSignals::install(terminal)?.watch(to_session, saved_terminal));
+    let mut signals = SessionSignals::new(caught);
+
     let unstarted = |error: anyhow::Error| before_start(conn, opts, error);
-    let (mut send, mut recv) = conn
-        .open_bi()
+    let start = async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .context("opening the session stream")
+            .map_err(unstarted)?;
+
+        write_frame(
+            &mut send,
+            &Frame::Request(Request {
+                version: PROTOCOL_VERSION,
+                user: opts.user.clone(),
+                command: opts.command.clone(),
+                pty: pty_req,
+                env,
+            }),
+        )
         .await
-        .context("opening the session stream")
+        .context("sending the session request")
         .map_err(unstarted)?;
 
-    write_frame(
-        &mut send,
-        &Frame::Request(Request {
-            version: PROTOCOL_VERSION,
-            user: opts.user.clone(),
-            command: opts.command.clone(),
-            pty: pty_req,
-            env,
-        }),
-    )
-    .await
-    .context("sending the session request")
-    .map_err(unstarted)?;
-
-    // Wait for the server's verdict before touching the local terminal.
-    let verdict = read_frame(&mut recv)
-        .await
-        .map_err(|e| unstarted(e.into()))?;
+        // Wait for the server's verdict before touching the local terminal.
+        let verdict = read_frame(&mut recv)
+            .await
+            .map_err(|e| unstarted(e.into()))?;
+        Ok::<_, anyhow::Error>((send, recv, verdict))
+    };
+    // A signal for the remote command waits until there is one to pass it
+    // to. One that ends qsh ends it here, and `run` closes the connection.
+    let (send, mut recv, verdict) = tokio::select! {
+        biased;
+        Some(status) = signals.until_fatal_before_start() => return Ok(status),
+        started = start => started?,
+    };
     match verdict {
         Some(Frame::Started) => {}
         Some(Frame::Error(msg)) => {
@@ -601,26 +626,21 @@ async fn session(conn: &quinn::Connection, opts: &Options) -> Result<i32> {
         None => bail!("server closed the session without a reply"),
     }
 
-    let terminal = use_pty && !opts.no_stdin && std::io::stdin().is_terminal();
-    // Register the handlers *before* touching the terminal. A signal
+    // The handlers are in place *before* the terminal is touched. A signal
     // arriving between changing the termios and the handler being ready
     // would take the default action and leave the terminal raw — no echo,
     // no line editing, and no obvious way back.
-    let signals = FatalSignals::install(terminal)?;
     let raw = if terminal {
-        Some(RawMode::enable(stdin_fd).context("switching the terminal to raw mode")?)
+        let raw = RawMode::enable(stdin_fd).context("switching the terminal to raw mode")?;
+        // For the watcher, which puts the terminal back if it has to exit.
+        let _ = raw_mode.send((stdin_fd, raw.saved()));
+        Some(raw)
     } else {
         None
     };
-    // Tokio installs a process-wide signal disposition that is not restored
-    // when a Signal stream is dropped. Keep this watcher for the process
-    // lifetime so an embedding process still terminates on a later signal.
-    let (to_session, caught) = mpsc::channel(1);
-    let saved = raw.as_ref().map(|guard| (stdin_fd, guard.saved()));
-    tokio::spawn(signals.watch(to_session, saved));
 
     let blocking = BlockingStdio::enable();
-    let result = pump(send, recv, sent_size, opts.no_stdin, caught).await;
+    let result = pump(send, recv, sent_size, opts.no_stdin, signals).await;
     drop(raw);
     drop(blocking);
     result
@@ -689,7 +709,7 @@ async fn pump(
     mut recv: quinn::RecvStream,
     sent_size: Option<crate::proto::PtySize>,
     no_stdin: bool,
-    mut caught: mpsc::Receiver<Caught>,
+    mut signals: SessionSignals,
 ) -> Result<i32> {
     let use_pty = sent_size.is_some();
     let (tx, mut rx) = mpsc::channel::<Frame>(64);
@@ -725,14 +745,14 @@ async fn pump(
     let mut stderr = tokio::io::stderr();
     let result = tokio::select! {
         biased;
-        Some(status) = until_fatal(&mut caught, tx) => Ok(status),
+        Some(status) = signals.until_fatal(tx) => Ok(status),
         result = until_disconnect(
             receive_output(&mut recv, &mut stdout, &mut stderr),
             disconnected,
         ) => result,
     };
     // From here on, a further signal exits, once the close has had its time.
-    drop(caught);
+    drop(signals);
     tasks.shutdown().await;
     let _ = recv.stop(0u32.into());
     result
@@ -998,10 +1018,14 @@ impl FatalSignals {
 
     /// Hand each signal to the session. Once the session has ended, put the
     /// terminal back, if there was one, and exit on the next.
+    ///
+    /// `terminal` receives what to put back, if the session switches a
+    /// terminal to raw mode: that happens after the server's reply, and
+    /// this starts watching before the request.
     async fn watch(
         mut self,
         session: mpsc::Sender<Caught>,
-        terminal: Option<(RawFd, nix::sys::termios::Termios)>,
+        mut terminal: oneshot::Receiver<(RawFd, nix::sys::termios::Termios)>,
     ) {
         loop {
             let caught = self.recv().await;
@@ -1011,8 +1035,8 @@ impl FatalSignals {
                 // session. Exiting before the close has left would keep the
                 // remote command until the server's idle timeout.
                 tokio::time::sleep(CLOSE_GRACE).await;
-                if let Some((fd, saved)) = &terminal {
-                    pty::restore_termios(*fd, saved);
+                if let Ok((fd, saved)) = terminal.try_recv() {
+                    pty::restore_termios(fd, &saved);
                 }
                 let mut stdout = tokio::io::stdout();
                 let _ = stdout.flush().await;
@@ -1027,37 +1051,93 @@ impl FatalSignals {
 /// can catch both.
 const REPEAT_GRACE: Duration = Duration::from_millis(200);
 
-/// Wait for a signal that ends the session, and return 128+n for it.
+/// What the signals qsh catches ask of one session, from before its request
+/// is sent until it ends.
 ///
 /// A relayed signal goes to the remote command, so that it can clean up and
 /// its status becomes qsh's. Another one before that command has ended ends
 /// the session here: on a dead path the first never arrives, and pressing
-/// Ctrl-C again must still get the user out.
-async fn until_fatal(caught: &mut mpsc::Receiver<Caught>, tx: Outbound) -> Option<i32> {
-    let (sig, relayed) = caught.recv().await?;
-    let Some(name) = relayed else {
-        return Some(128 + sig);
-    };
-    let relayed_at = std::time::Instant::now();
-    let mut next = std::pin::pin!(async {
-        loop {
-            let (number, _) = caught.recv().await?;
-            if number != sig || relayed_at.elapsed() >= REPEAT_GRACE {
-                return Some(128 + number);
-            }
+/// Ctrl-C again must still get the user out. That holds before the server
+/// has answered the request as well, where the first waits for the command
+/// to be there.
+struct SessionSignals {
+    caught: mpsc::Receiver<Caught>,
+    /// The signal that is relayed, and when it was caught.
+    relayed: Option<(libc::c_int, std::time::Instant)>,
+    /// The name it goes out under, until it has gone out.
+    unsent: Option<&'static str>,
+}
+
+/// What a caught signal asks for.
+enum Asked {
+    /// Pass it to the remote command, under this name.
+    Relay(&'static str),
+    /// End the session with this status.
+    End(i32),
+}
+
+impl SessionSignals {
+    fn new(caught: mpsc::Receiver<Caught>) -> Self {
+        Self {
+            caught,
+            relayed: None,
+            unsent: None,
         }
-    });
-    tokio::select! {
-        sent = tx.send(Frame::Signal(name.into())) => {
-            if sent.is_err() {
-                return Some(128 + sig);
-            }
-        }
-        // The queue can be full when the path is dead; the second signal must
-        // not wait for room.
-        status = &mut next => return status,
     }
-    next.await
+
+    /// The next signal that asks for something. `None`: nobody is watching.
+    async fn next(&mut self) -> Option<Asked> {
+        loop {
+            let (number, name) = self.caught.recv().await?;
+            match (self.relayed, name) {
+                (None, Some(name)) => {
+                    self.relayed = Some((number, std::time::Instant::now()));
+                    return Some(Asked::Relay(name));
+                }
+                (Some((sig, at)), _) if number == sig && at.elapsed() < REPEAT_GRACE => {}
+                _ => return Some(Asked::End(128 + number)),
+            }
+        }
+    }
+
+    /// Before the server has answered the request: wait for a signal that
+    /// ends the session, and return 128+n for it. One to relay is kept for
+    /// [`Self::until_fatal`], which has a session to send it on.
+    async fn until_fatal_before_start(&mut self) -> Option<i32> {
+        loop {
+            match self.next().await? {
+                Asked::Relay(name) => self.unsent = Some(name),
+                Asked::End(status) => return Some(status),
+            }
+        }
+    }
+
+    /// Wait for a signal that ends the session, and return 128+n for it.
+    /// Relays the one that is to be relayed, caught before the session
+    /// started or now.
+    async fn until_fatal(&mut self, tx: Outbound) -> Option<i32> {
+        loop {
+            let asked = match self.unsent {
+                None => self.next().await?,
+                Some(name) => tokio::select! {
+                    sent = tx.send(Frame::Signal(name.into())) => {
+                        if sent.is_err() {
+                            return self.relayed.map(|(sig, _)| 128 + sig);
+                        }
+                        self.unsent = None;
+                        continue;
+                    }
+                    // The queue can be full when the path is dead; the second
+                    // signal must not wait for room.
+                    asked = self.next() => asked?,
+                },
+            };
+            match asked {
+                Asked::Relay(name) => self.unsent = Some(name),
+                Asked::End(status) => return Some(status),
+            }
+        }
+    }
 }
 
 /// The signals whose default action ends qsh and that a handler can catch.
@@ -1350,9 +1430,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_signal_ends_the_session_that_the_first_was_relayed_to() {
-        let (signals, mut caught) = mpsc::channel(1);
+        let (signals, caught) = mpsc::channel(1);
         let (tx, mut rx) = mpsc::channel(4);
-        let session = tokio::spawn(async move { until_fatal(&mut caught, tx).await });
+        let session =
+            tokio::spawn(async move { SessionSignals::new(caught).until_fatal(tx).await });
         signals.send((libc::SIGINT, Some("INT"))).await.unwrap();
         assert!(matches!(rx.recv().await, Some(Frame::Signal(name)) if name == "INT"));
         // `timeout` signals qsh and then its process group: one INT, caught twice.
@@ -1371,25 +1452,31 @@ mod tests {
         assert!(rx.try_recv().is_err(), "the second signal was relayed too");
 
         // A signal that is not relayed ends the session at once.
-        let (signals, mut caught) = mpsc::channel(1);
+        let (signals, caught) = mpsc::channel(1);
         let (tx, mut rx) = mpsc::channel(4);
         signals.send((libc::SIGHUP, None)).await.unwrap();
-        assert_eq!(until_fatal(&mut caught, tx).await, Some(128 + libc::SIGHUP));
+        assert_eq!(
+            SessionSignals::new(caught).until_fatal(tx).await,
+            Some(128 + libc::SIGHUP)
+        );
         assert!(rx.try_recv().is_err());
 
         // Without a watcher, nothing ends the session.
-        let (signals, mut caught) = mpsc::channel::<Caught>(1);
+        let (signals, caught) = mpsc::channel::<Caught>(1);
         drop(signals);
-        assert_eq!(until_fatal(&mut caught, mpsc::channel(1).0).await, None);
+        let mut unwatched = SessionSignals::new(caught);
+        assert_eq!(unwatched.until_fatal_before_start().await, None);
+        assert_eq!(unwatched.until_fatal(mpsc::channel(1).0).await, None);
     }
 
     #[tokio::test]
     async fn a_second_signal_ends_the_session_while_the_first_waits_for_room() {
         // On a dead path the outbound queue fills, and nothing drains it.
-        let (signals, mut caught) = mpsc::channel(1);
+        let (signals, caught) = mpsc::channel(1);
         let (tx, mut rx) = mpsc::channel(1);
         tx.send(Frame::Stdin(vec![1])).await.unwrap();
-        let session = tokio::spawn(async move { until_fatal(&mut caught, tx).await });
+        let session =
+            tokio::spawn(async move { SessionSignals::new(caught).until_fatal(tx).await });
         signals.send((libc::SIGINT, Some("INT"))).await.unwrap();
         signals.send((libc::SIGINT, Some("INT"))).await.unwrap();
         tokio::time::sleep(REPEAT_GRACE).await;
@@ -1407,13 +1494,70 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(Frame::Stdin(data)) if data == [1]));
 
         // A relay that cannot be delivered at all ends the session at once.
-        let (signals, mut caught) = mpsc::channel(1);
+        let (signals, caught) = mpsc::channel(1);
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         signals.send((libc::SIGTERM, Some("TERM"))).await.unwrap();
         assert_eq!(
-            until_fatal(&mut caught, tx).await,
+            SessionSignals::new(caught).until_fatal(tx).await,
             Some(128 + libc::SIGTERM)
+        );
+    }
+
+    /// The signals are caught from before the request is sent, not from the
+    /// server's reply on: in between the remote command may already run, and
+    /// a signal that took its default action then ended qsh without a word
+    /// to the server. One for the command waits for the session and goes out
+    /// first thing.
+    #[tokio::test]
+    async fn a_signal_before_the_servers_reply_waits_for_the_session() {
+        let soon = Duration::from_secs(1);
+        let (caught, receiver) = mpsc::channel(4);
+        let mut signals = SessionSignals::new(receiver);
+        // `timeout` signals qsh and then its process group: one INT, caught twice.
+        caught.send((libc::SIGINT, Some("INT"))).await.unwrap();
+        caught.send((libc::SIGINT, Some("INT"))).await.unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_millis(50),
+            signals.until_fatal_before_start(),
+        );
+        assert!(
+            waited.await.is_err(),
+            "a signal for the remote command ended the session before it started"
+        );
+        // The server has answered: there is a session to send it on.
+        let (tx, mut rx) = mpsc::channel(4);
+        let session = tokio::spawn(async move { signals.until_fatal(tx).await });
+        let relayed = tokio::time::timeout(soon, rx.recv()).await.unwrap();
+        assert!(matches!(relayed, Some(Frame::Signal(name)) if name == "INT"));
+        tokio::time::sleep(REPEAT_GRACE).await;
+        assert!(!session.is_finished() && rx.try_recv().is_err());
+        // The command has had its signal. Another one ends the session.
+        caught.send((libc::SIGINT, Some("INT"))).await.unwrap();
+        let status = tokio::time::timeout(soon, session).await.unwrap().unwrap();
+        assert_eq!(status, Some(128 + libc::SIGINT));
+        assert!(rx.try_recv().is_err(), "the second signal was relayed too");
+
+        // No reply comes, on a dead path or from a server that is stuck:
+        // pressing Ctrl-C again gets the user out.
+        let (caught, receiver) = mpsc::channel(4);
+        let mut signals = SessionSignals::new(receiver);
+        let waiting = tokio::spawn(async move { signals.until_fatal_before_start().await });
+        caught.send((libc::SIGINT, Some("INT"))).await.unwrap();
+        tokio::time::sleep(REPEAT_GRACE).await;
+        assert!(!waiting.is_finished());
+        caught.send((libc::SIGINT, Some("INT"))).await.unwrap();
+        let status = tokio::time::timeout(soon, waiting).await.unwrap().unwrap();
+        assert_eq!(status, Some(128 + libc::SIGINT));
+
+        // A signal that is not relayed ends the session before its start too.
+        let (caught, receiver) = mpsc::channel(4);
+        caught.send((libc::SIGHUP, None)).await.unwrap();
+        assert_eq!(
+            SessionSignals::new(receiver)
+                .until_fatal_before_start()
+                .await,
+            Some(128 + libc::SIGHUP)
         );
     }
 

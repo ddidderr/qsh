@@ -282,6 +282,54 @@ def test_a_timeout_reaches_the_remote_command_once(alice, server, signal):
     assert r.rc == 7, r.describe()
 
 
+# EXEC-24. With 1.5 s each way, the command runs on the server from 1.5 s
+# after the request left, and the server's answer reaches the client 1.5 s
+# after that. A real server on a fast network leaves that gap open for
+# microseconds; a busy machine found it.
+ANSWER_DELAY_MS = 1500
+
+
+@pytest.mark.plan("EXEC-24")
+def test_a_signal_before_the_servers_answer_reaches_the_command(alice, server, make_link):
+    """INT to qsh while the command already runs and the server's answer is still on its way.
+
+    qsh caught signals only from the answer on, so this one took its default
+    action: it ended qsh, the command never heard of it, and it ran on until
+    the server's idle timeout. Now the signal waits for the answer and goes
+    to the command first thing.
+    """
+    link = make_link("server:303", delay_ms=ANSWER_DELAY_MS)
+    alice.pin(link.host, server.fp, port=link.port)
+    marker = "30.241"
+    script = f"trap 'echo got-INT; kill $!; exit 7' INT; echo ready; sleep {marker} & wait"
+    argv = alice.argv("netsim", "sh", "-c", script, port=link.port, options=("--connect-timeout", "60"))
+    proc = alice.node.popen(argv, user="alice")
+    server.node.wait_running(f"sleep {marker}", timeout=60)
+    alice.node.run(["pkill", "-INT", "-u", "alice", "-x", "qsh"], check=True)
+    out, err = proc.communicate(timeout=60)
+    assert out.decode().split() == ["ready", "got-INT"], err.decode()
+    assert proc.returncode == 7, err.decode()
+
+
+@pytest.mark.plan("EXEC-24")
+def test_a_signal_that_ends_qsh_before_the_servers_answer_ends_the_command(alice, server, make_link):
+    """USR1, which is not relayed, in the same gap: qsh closes the connection on its way out.
+
+    The server's idle timeout is 60 s. The command is gone as soon as the
+    close has crossed the link.
+    """
+    link = make_link("server:303", delay_ms=ANSWER_DELAY_MS)
+    alice.pin(link.host, server.fp, port=link.port)
+    marker = "30.242"
+    argv = alice.argv("netsim", "sleep", marker, port=link.port, options=("--connect-timeout", "60"))
+    proc = alice.node.popen(argv, user="alice")
+    server.node.wait_running(f"sleep {marker}", timeout=60)
+    alice.node.run(["pkill", "-USR1", "-u", "alice", "-x", "qsh"], check=True)
+    _, err = proc.communicate(timeout=60)
+    assert proc.returncode == 128 + 10, err.decode()
+    server.node.wait_gone(f"sleep {marker}", timeout=10)
+
+
 @pytest.mark.plan("EXEC-23")
 def test_an_argument_that_is_not_utf8_is_refused_cleanly(alice):
     """qsh/1 carries text arguments; a Latin-1 file name is refused, not a crash."""
