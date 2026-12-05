@@ -7,6 +7,7 @@ about exactly that, and then the scenario does it itself.
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import re
@@ -201,6 +202,54 @@ def parse_fingerprint(text: str, label: str) -> str:
     if not match:
         raise CommandFailed(f"no `{label}` fingerprint in:\n{text}")
     return match.group(1)
+
+
+def _der_element(data: bytes, at: int) -> tuple[int, int, int]:
+    """Tag, start of the contents and end of the DER element at `at`."""
+    tag, length, start = data[at], data[at + 1], at + 2
+    if length & 0x80:
+        size = length & 0x7F
+        length = int.from_bytes(data[start : start + size], "big")
+        start += size
+    return tag, start, start + length
+
+
+def _der(tag: int, contents: bytes) -> bytes:
+    length = len(contents)
+    if length < 0x80:
+        return bytes([tag, length]) + contents
+    size = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(size)]) + size + contents
+
+
+def with_unknown_critical_extension(cert_pem: bytes) -> bytes:
+    """The certificate with one more extension: critical, and unknown to everyone.
+
+    Still well-formed X.509, so a lenient parser reads it. A strict one, such
+    as a TLS stack's, must refuse a certificate with a critical extension it
+    does not know (RFC 5280, 4.2). The signature no longer covers the
+    contents, which nothing in qsh looks at: keys are pinned, not certified.
+    """
+    body = b"".join(line for line in cert_pem.splitlines() if not line.startswith(b"-----"))
+    der = base64.b64decode(body)
+    _, cert_start, cert_end = _der_element(der, 0)
+    _, tbs_start, tbs_end = _der_element(der, cert_start)
+    # The extensions are the last field of the TBSCertificate: [3] { SEQUENCE OF Extension }.
+    at = tbs_start
+    while True:
+        tag, start, end = _der_element(der, at)
+        if tag == 0xA3:
+            break
+        at = end
+        assert at < tbs_end, "the certificate has no extensions"
+    _, list_start, list_end = _der_element(der, start)
+    # 1.3.6.1.4.1.55555.1, critical, holding an ASN.1 NULL.
+    unknown = _der(0x30, _der(0x06, bytes.fromhex("2b0601040183b20301")) + _der(0x01, b"\xff") + _der(0x04, b"\x05\x00"))
+    extensions = _der(0xA3, _der(0x30, der[list_start:list_end] + unknown))
+    changed = _der(0x30, _der(0x30, der[tbs_start:at] + extensions) + der[tbs_end:cert_end])
+    lines = base64.encodebytes(changed).replace(b"\n", b"")
+    wrapped = b"\n".join(lines[i : i + 64] for i in range(0, len(lines), 64))
+    return b"-----BEGIN CERTIFICATE-----\n" + wrapped + b"\n-----END CERTIFICATE-----\n"
 
 
 class NetLink:

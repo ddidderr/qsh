@@ -488,6 +488,12 @@ its key.
 private keys, unrelated text, and later changes to the submitted path are not
 copied into the authorization store.
 
+An entry the server cannot use is named in a warning and skipped, and the
+others are not affected: a certificate copied in by hand that is damaged,
+holds another kind of key, or is one the handshake would refuse, or a policy
+that cannot be read. `authorize` refuses such a certificate in the first
+place.
+
 Two authorization names may not hold the same public key. If concurrent or
 interrupted administration leaves duplicate fingerprints on disk, the server
 refuses every conflicting entry instead of choosing one by filename. `list`
