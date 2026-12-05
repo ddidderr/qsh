@@ -51,11 +51,13 @@ pem = "3"
 # `default-features = false` keeps `heapless` out of the graph: it is only
 # needed for no_std targets and drags in the unmaintained `atomic-polyfill`.
 postcard = { version = "1", default-features = false, features = ["use-std"] }
+# No `bloom`: with it the server hands every peer tokens that let later
+# connections from that address skip the Retry, before the peer has
+# authenticated. qsh's client never uses them, and a forged packet can.
 quinn = { version = "0.11", default-features = false, features = [
     "log",
     "runtime-tokio",
     "rustls-aws-lc-rs",
-    "bloom",
 ] }
 # ML-DSA key generation sits behind rcgen's `aws_lc_rs_unstable` feature: it
 # tracks aws-lc-rs's ML-DSA API, which aws-lc-rs still marks unstable.

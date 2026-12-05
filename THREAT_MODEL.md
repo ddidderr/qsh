@@ -21,8 +21,10 @@ Boundaries qsh must hold:
   parses a session request.
 - They cannot hold server resources beyond the pre-authentication budgets:
   32 handshakes in flight, at most 4 from one source, a 5 s handshake
-  deadline, QUIC address validation (retry) before work is done. One source
-  is an IPv4 address or an IPv6 /64, which is what a single IPv6 host has.
+  deadline, QUIC address validation (retry) before work is done, on every
+  connection: the server issues no token that lets a later one skip it. One
+  source is an IPv4 address or an IPv6 /64, which is what a single IPv6 host
+  has.
 - They cannot make the server write one log line per attempt. Failures are
   counted and reported in batches.
 
@@ -112,8 +114,12 @@ Boundaries:
   1024, which only root may bind, and the default listener holds it for IPv4
   and IPv6 alike.
 
-Not promised: the same for an operator-chosen port from 1024 up, which any
-account may bind while the daemon is down. Pinned clients still refuse the
+Not promised: the same for a port that is not root's alone, which any account
+may bind while the daemon is down. That is an operator-chosen port from 1024
+up, and every port where `net.ipv4.ip_unprivileged_port_start` says so: Docker
+sets it to 0 in a container with its own network namespace, unless the
+container is started with `--sysctl net.ipv4.ip_unprivileged_port_start=1024`.
+The server warns at start in both cases. Pinned clients still refuse the
 impostor.
 
 ### 5. Local unprivileged user on the client host

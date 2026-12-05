@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 
 import pytest
 
-from harness.qsh import RELOAD_SETTLE, QshServer, unique
+from harness.qsh import RELOAD_SETTLE, QshServer, unique, with_unknown_critical_extension
 from harness.terminal import Terminal
 
 
@@ -341,6 +341,60 @@ def test_account_controls_outside_qsh_do_not_gate_it(make_client, server):
     # The authorization is the gate: revoking it is what ends access.
     server.revoke(member.entry)
     assert member.run("server", "true").rc == 255
+
+
+@pytest.mark.plan("AUTH-21")
+def test_a_certificate_qsh_cannot_use_costs_only_its_own_entry(make_client, fast_server):
+    """A file copied into `authorized/` by hand that only one of qsh's two certificate parsers reads.
+
+    The store took the file with one parser and then failed as a whole when
+    the other, the handshake's, was asked for its key. The daemon kept the
+    authorizations it had, so nothing changed any more, revocations
+    included; `list`, `revoke` and `authorize` failed without naming the
+    file; and a restart did not come up. Now the file is one bad entry:
+    named, skipped, and nothing else's business.
+    """
+    server = fast_server
+    member = make_client("alice", authorize_as="alice", on=server)
+    newcomer = make_client("alice", on=server)
+    stranger = make_client("alice", on=server)
+    name = unique("copied")
+    base = f"/etc/qsh/authorized/{name}"
+    unusable = "cannot be used in a handshake"
+    since = server.cursor()
+    server.node.write(f"{base}.crt", with_unknown_critical_extension(stranger.cert()))
+    server.node.write(f"{base}.toml", 'user = "root"\n')
+    try:
+        ignored = rf"ignoring authorization `{name}`: .*{re.escape(base)}\.crt.*{unusable}"
+        server.wait_journal(ignored, since)
+        listed = server.admin("list", check=False)
+        assert listed.rc == 0 and member.entry in listed.stdout and name not in listed.stdout, listed.describe()
+        assert re.search(ignored, listed.stderr), listed.describe()
+        # `authorize` would not have taken it.
+        refused = server.admin("authorize", f"{base}.crt", "--user", "alice", "--name", unique("odd"), check=False)
+        assert refused.rc != 0 and unusable in refused.stderr, refused.describe()
+        # Its key opens nothing, as root or as anyone.
+        assert stranger.run(server.host, "true").rc == 255
+        # Changes beside it take effect: an authorization, then a revocation.
+        assert member.run(server.host, "true").rc == 0
+        assert newcomer.run(server.host, "true").rc == 255
+        server.authorize(newcomer.cert(), user="alice", name=newcomer.entry)
+        assert newcomer.run(server.host, "true").rc == 0
+        server.revoke(member.entry)
+        assert member.run(server.host, "true").rc == 255
+        # And the daemon comes up with the file in place.
+        server.restart()
+        assert newcomer.run(server.host, "true").rc == 0
+        journal = server.journal(since)
+        assert "cannot reload authorizations" not in journal, journal
+        # Said when the file appeared and again at the start, not once a second.
+        assert len(re.findall(ignored, journal)) == 2, journal
+    finally:
+        server.node.sh(f"rm -f {base}.crt {base}.toml")
+        if not server.is_active():
+            server.node.run(["systemctl", "reset-failed", server.unit])
+            server.restart()
+        server.revoke(newcomer.entry, settle=False, check=False)
 
 
 # ---------------------------------------------------------------- AUTH-18
