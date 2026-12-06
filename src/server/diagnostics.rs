@@ -161,7 +161,11 @@ impl Diagnostics {
     }
 }
 
-fn bounded(message: &str, max_chars: usize) -> String {
+/// What someone else chose to say, as it may be written to a log or a
+/// terminal: at most `max_chars` characters, on one line, with every control
+/// character replaced. The client uses it too, for what a peer says before it
+/// is authenticated.
+pub(crate) fn bounded(message: &str, max_chars: usize) -> String {
     message
         .chars()
         .take(max_chars)

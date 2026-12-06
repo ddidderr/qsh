@@ -415,9 +415,24 @@ async fn connect_one(
     }
 }
 
+/// The most of a peer's own words that a connection error repeats.
+const PEER_WORDS_MAX_CHARS: usize = 512;
+
 /// Turn a connection failure into a message that says what to do next.
+///
+/// The error can carry words the peer chose: the reason of its close. Until
+/// the handshake has finished, "the peer" is whoever answered. QUIC protects
+/// its first packets with keys derived from a value the client sends in clear
+/// (RFC 9001, section 5.2), so anyone who sees the client's first packet can
+/// answer it with a close and any reason, for a pinned host as for an unknown
+/// one. A terminal obeys control characters rather than showing them: with
+/// them such a reason could erase this message and write another in qsh's
+/// name, or set the window title or the clipboard. So they are replaced and
+/// the length is bounded, as the server does with what a client sends before
+/// it logs it. Only a pinned server's output reaches the terminal as it is.
 fn connect_error(e: &quinn::ConnectionError, opts: &Options, addr: SocketAddr) -> anyhow::Error {
-    let base = anyhow!("cannot connect to {} ({addr}): {e}", opts.host);
+    let said = crate::server::diagnostics::bounded(&e.to_string(), PEER_WORDS_MAX_CHARS);
+    let base = anyhow!("cannot connect to {} ({addr}): {said}", opts.host);
     match e {
         quinn::ConnectionError::TimedOut => anyhow!(
             "{base}\n\nNo response. Check that qsh-server is running and that UDP port {} is \
@@ -1939,6 +1954,87 @@ mod tests {
             "{error}"
         );
         server.close(0u32.into(), b"done");
+    }
+
+    /// The reason of a close that arrives before the handshake has finished
+    /// is not the server's word: anyone on the path can forge one. Printed as
+    /// it came, it drove the user's terminal: here it erases qsh's own line
+    /// and writes another, and sets the title and the clipboard (security
+    /// review 2026-12-06, D5; threat model, actor 2).
+    #[test]
+    fn what_a_peer_says_before_it_is_authenticated_cannot_drive_the_terminal() {
+        let addr: SocketAddr = "127.0.0.1:303".parse().unwrap();
+        let opts = Options {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            user: None,
+            command: None,
+            pty: PtyPolicy::Never,
+            env: vec![],
+            host_key_policy: HostKeyPolicy::Refuse,
+            paths_dir: None,
+            quiet: true,
+            no_stdin: false,
+            family: AddressFamily::V4,
+            connect_timeout_secs: 5,
+        };
+        // ESC and BEL, a carriage return, a newline, a backspace, and CSI as
+        // the single C1 character some terminals take for `ESC [`.
+        let forged =
+            "\x1b]0;title\x07\x1b]52;c;Y2xpcA==\x07\x1b[2K\rqsh: all is well\n\x08\u{9b}2J";
+        let closes = [
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::CONNECTION_REFUSED,
+                frame_type: None,
+                reason: forged.as_bytes().to_vec().into(),
+            }),
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                error_code: 7u32.into(),
+                reason: forged.as_bytes().to_vec().into(),
+            }),
+        ];
+        for close in &closes {
+            // The premise: quinn hands the reason on as the peer sent it.
+            assert!(close.to_string().contains('\x1b'), "{close:?}");
+            let message = format!("{:#}", connect_error(close, &opts, addr));
+            assert!(
+                !message.contains(char::is_control),
+                "a control character reached the message: {message:?}"
+            );
+            // Still said, as text, after qsh's own words.
+            assert!(
+                message.starts_with("cannot connect to 127.0.0.1 (127.0.0.1:303): ")
+                    && message.contains("]0;title")
+                    && message.contains("qsh: all is well"),
+                "{message:?}"
+            );
+        }
+
+        // Nor can a peer bury qsh's words under its own: what is repeated of
+        // them is bounded.
+        let long = quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::CONNECTION_REFUSED,
+            frame_type: None,
+            reason: vec![b'x'; 60_000].into(),
+        });
+        let message = format!("{:#}", connect_error(&long, &opts, addr));
+        assert!(
+            message.chars().count() < PEER_WORDS_MAX_CHARS + 100,
+            "{} characters",
+            message.chars().count()
+        );
+
+        // A close during the handshake keeps qsh's own advice, with its line
+        // breaks, after the peer's words.
+        let deadline = quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::APPLICATION_ERROR,
+            frame_type: None,
+            reason: forged.as_bytes().to_vec().into(),
+        });
+        let message = format!("{:#}", connect_error(&deadline, &opts, addr));
+        let (peer, advice) = message.split_once("\n\n").unwrap();
+        assert!(!peer.contains(char::is_control), "{peer:?}");
+        assert!(advice.starts_with("The server ended the login"), "{advice}");
     }
 
     #[test]

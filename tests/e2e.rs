@@ -1078,6 +1078,180 @@ fn a_changed_host_key_is_refused() {
     );
 }
 
+/// Someone on the path between a client and its server: it answers the first
+/// packet of every QUIC connection with a close, and a reason of its choosing.
+///
+/// It needs no secret for that. QUIC protects its Initial packets with keys
+/// derived from the connection ID the client sends in clear (RFC 9001,
+/// section 5.2), so whoever sees that packet can write a reply the client
+/// takes for the server's.
+struct ForgedCloses {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    answering: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ForgedCloses {
+    fn saying(reason: &'static [u8]) -> Self {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let answering = std::thread::spawn(move || {
+            let mut packet = [0u8; 2048];
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((length, client)) = socket.recv_from(&mut packet) else {
+                    continue;
+                };
+                if let Some(close) = forged_close(&packet[..length], reason) {
+                    socket.send_to(&close, client).unwrap();
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            answering: Some(answering),
+        }
+    }
+}
+
+impl Drop for ForgedCloses {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(answering) = self.answering.take() {
+            let _ = answering.join();
+        }
+    }
+}
+
+/// A server's Initial packet for the connection `first` opens, carrying only
+/// `CONNECTION_CLOSE` with `reason`. `None` if `first` is no QUIC 1 Initial.
+fn forged_close(first: &[u8], reason: &[u8]) -> Option<Vec<u8>> {
+    // Two bytes each (RFC 9000, section 16): enough for a reason that fits a
+    // packet.
+    fn varint(value: usize) -> [u8; 2] {
+        (0x4000 | u16::try_from(value).unwrap()).to_be_bytes()
+    }
+
+    // A long header: flags, version, and the two connection IDs with a length
+    // byte each. Nothing in it is encrypted.
+    if first.first()? & 0xf0 != 0xc0 || first.get(1..5)? != [0, 0, 0, 1] {
+        return None;
+    }
+    let to = usize::from(*first.get(5)?);
+    let destination = first.get(6..6 + to)?;
+    let from = usize::from(*first.get(6 + to)?);
+    let source = first.get(7 + to..7 + to + from)?;
+
+    let keys = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()?
+        .quic_suite()?
+        .keys(destination, rustls::Side::Server, rustls::quic::Version::V1)
+        .local;
+
+    // The frame: CONNECTION_CLOSE (0x1c), error CONNECTION_REFUSED (2), no
+    // offending frame type, the reason.
+    let mut frame = vec![0x1c, 0x02, 0x00];
+    frame.extend(varint(reason.len()));
+    frame.extend(reason);
+
+    // The header: an Initial with a two-byte packet number, addressed to the
+    // ID the client gave itself, from an ID of ours, without a token.
+    let ours = [0xaa; 8];
+    let mut packet = vec![0xc1, 0, 0, 0, 1];
+    packet.push(u8::try_from(source.len()).unwrap());
+    packet.extend(source);
+    packet.push(u8::try_from(ours.len()).unwrap());
+    packet.extend(ours);
+    packet.push(0);
+    packet.extend(varint(2 + frame.len() + 16));
+    let number = packet.len();
+    packet.extend([0, 0]);
+    let header = packet.len();
+    packet.extend(frame);
+
+    let (head, body) = packet.split_at_mut(header);
+    let tag = keys.packet.encrypt_in_place(0, head, body).ok()?;
+    packet.extend(tag.as_ref());
+    // Header protection is keyed by a sample of the ciphertext that starts
+    // four bytes after the packet number does.
+    let sample = packet
+        .get(number + 4..number + 4 + keys.header.sample_len())?
+        .to_vec();
+    let (flags, rest) = packet.split_first_mut()?;
+    keys.header
+        .encrypt_in_place(&sample, flags, rest.get_mut(number - 1..number + 1)?)
+        .ok()?;
+    Some(packet)
+}
+
+/// Until the handshake has finished, the reason of a close is the word of
+/// whoever answered, and anyone on the path can answer. qsh printed it as it
+/// came, so a stranger could drive the user's terminal: erase qsh's own line
+/// and write another in its place, set the window title, set the clipboard.
+/// It worked against a pinned host as against an unknown one, since it comes
+/// before any certificate (security review 2026-12-06, D5; threat model,
+/// actor 2).
+#[test]
+fn a_close_forged_before_authentication_cannot_drive_the_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client_dir = tmp.path().join("client");
+    run(
+        CLIENT_BIN,
+        &["keygen", "--identity", client_dir.to_str().unwrap()],
+    );
+    // Sets the title, erases the line qsh is writing and writes another.
+    let on_path = ForgedCloses::saying(b"\x1b]0;title\x07\x1b[2K\rqsh: all is well");
+    let port = on_path.port.to_string();
+    let connect = |policy: &[&str]| {
+        let out = Command::new(CLIENT_BIN)
+            .args(["-i", client_dir.to_str().unwrap(), "-p", &port])
+            .args(policy)
+            .args(["127.0.0.1", "true"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    // A host the client has never seen, then the same host with a pin.
+    let unknown = connect(&["--accept-new"]);
+    run(
+        CLIENT_BIN,
+        &[
+            "known-hosts",
+            "-i",
+            client_dir.to_str().unwrap(),
+            "add",
+            &format!("127.0.0.1:{port}"),
+            &format!("sha256:{}", "ab".repeat(32)),
+        ],
+    );
+    let pinned = connect(&["--refuse-new"]);
+
+    for said in [unknown, pinned] {
+        // The premise: the forged reason is what the client reports.
+        assert!(
+            said.starts_with("qsh: cannot connect to 127.0.0.1")
+                && said.contains("]0;title")
+                && said.contains("qsh: all is well"),
+            "{said:?}"
+        );
+        // As text, on qsh's own line: the newline that ends it is the only
+        // control character.
+        let line = said.strip_suffix('\n').unwrap();
+        assert!(
+            !line.contains(char::is_control),
+            "a control character from an unauthenticated peer reached the terminal: {said:?}"
+        );
+    }
+}
+
 #[test]
 fn sighup_is_logged_and_the_server_keeps_serving() {
     let mut f = Fixture::start(&[]);

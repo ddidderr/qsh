@@ -46,6 +46,11 @@ Boundaries:
   key exchange is ML-KEM-1024 alone, identities are ML-DSA-87 alone, and no
   other algorithm can be offered or configured.
 - Certificates outside their validity window are refused in both directions.
+- Before the server has proven its pinned key, they cannot drive the user's
+  terminal. QUIC protects its first packets with keys anyone on the path can
+  derive, so a close with any reason can be forged, for a pinned host too; the
+  client prints such a reason with control characters replaced and its length
+  bounded.
 
 ### 3. Authenticated client
 
