@@ -13,10 +13,11 @@ use crate::crypto::{load_cert, write_public, Fingerprint};
 /// Default UDP port.
 ///
 /// Below 1024, so that only root can bind it: on a higher port any local user
-/// could take the server's place whenever the daemon is not running. No
-/// service is registered on 303, for UDP or TCP, and it lies below the range
-/// from which RPC programs pick reserved ports at random (`bindresvport`, 512
-/// and up).
+/// could take the server's place whenever the daemon is not running. (Where
+/// the kernel puts that line elsewhere, as in a Docker container, `serve`
+/// warns.) No service is registered on 303, for UDP or TCP, and it lies below
+/// the range from which RPC programs pick reserved ports at random
+/// (`bindresvport`, 512 and up).
 pub const DEFAULT_PORT: u16 = 303;
 
 /// Environment variables a client may ask the server to set. Anything else is
@@ -387,8 +388,15 @@ impl AuthStore {
                 .and_then(|s| s.to_str())
                 .map(str::to_owned);
             let name = utf8_name.clone().unwrap_or_else(|| "?".to_owned());
-            let cert = match load_cert(&cert_path) {
-                Ok(cert) => cert,
+            // One file's trouble is that file's alone: it is named and
+            // skipped. An error returned from here is the whole store's, and
+            // the server then keeps the authorizations it had, revoked ones
+            // included.
+            let fingerprint = match load_cert(&cert_path).and_then(|cert| {
+                Fingerprint::of_cert(&cert)
+                    .with_context(|| format!("reading the key in {}", cert_path.display()))
+            }) {
+                Ok(fingerprint) => fingerprint,
                 Err(error) => {
                     warn(format!(
                         "qsh-server: ignoring authorization `{name}`: {error:#}"
@@ -396,7 +404,6 @@ impl AuthStore {
                     continue;
                 }
             };
-            let fingerprint = Fingerprint::of_cert(&cert)?;
             names_by_fingerprint
                 .entry(fingerprint)
                 .or_default()
@@ -1154,6 +1161,53 @@ mod tests {
                 && warning.contains("alpha")
                 && warning.contains("beta")
         }));
+    }
+
+    /// A certificate copied into `authorized/` by hand, valid X.509 that the
+    /// handshake's parser refuses, made the whole store fail to load. The
+    /// server then kept the authorizations it had, revoked ones included,
+    /// and `revoke`, `list` and `authorize` failed without naming the file
+    /// (security review 2026-12-03, B1).
+    #[test]
+    fn a_certificate_the_handshake_cannot_read_costs_only_its_own_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, _) =
+            crate::crypto::generate_identity("laptop", &["laptop".into()], 30).unwrap();
+        let fingerprint =
+            Fingerprint::of_cert(&crate::crypto::cert_from_pem(&cert_pem).unwrap()).unwrap();
+        fs::write(dir.path().join("laptop.crt"), &cert_pem).unwrap();
+        fs::write(
+            dir.path().join("laptop.toml"),
+            format!("user = \"alice\"\nkey_fingerprint = \"{fingerprint}\"\n"),
+        )
+        .unwrap();
+        let copied = dir.path().join("copied.crt");
+        fs::write(
+            &copied,
+            crate::crypto::generate_certificate_only_one_parser_reads().unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.path().join("copied.toml"), "user = \"root\"\n").unwrap();
+
+        let mut warnings = Vec::new();
+        let store =
+            AuthStore::load_with_warnings(dir.path(), |warning| warnings.push(warning)).unwrap();
+        assert_eq!(store.entries().count(), 1);
+        assert_eq!(store.lookup(&fingerprint).unwrap().meta.user, "alice");
+        // Said once, with the file and the reason.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("ignoring authorization `copied`")
+                && warnings[0].contains(copied.to_str().unwrap())
+                && warnings[0].contains("cannot be used in a handshake"),
+            "{warnings:?}"
+        );
+
+        // And a revocation beside it takes effect.
+        fs::remove_file(dir.path().join("laptop.crt")).unwrap();
+        fs::remove_file(dir.path().join("laptop.toml")).unwrap();
+        let store = AuthStore::load(dir.path()).unwrap();
+        assert!(store.lookup(&fingerprint).is_none() && store.is_empty());
     }
 
     #[test]

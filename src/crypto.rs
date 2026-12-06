@@ -56,8 +56,7 @@ impl Fingerprint {
         // parser to say where the key is, a certificate the two read
         // differently could prove one key and be authorized as another.
         let der = CertificateDer::from(der);
-        let cert = rustls::server::ParsedCertificate::try_from(&der)
-            .map_err(|e| anyhow!("malformed certificate: {e}"))?;
+        let cert = as_the_handshake_reads_it(&der)?;
         Ok(Self(Sha256::digest(cert.subject_public_key_info()).into()))
     }
 
@@ -95,9 +94,28 @@ impl Fingerprint {
     }
 }
 
-/// Parse exactly one DER certificate. Prefix parsers are unsafe at a trust
-/// boundary: accepting a valid prefix while later publishing the entire input
-/// would preserve bytes that were never validated.
+/// The certificate as rustls-webpki reads it: the parser of the handshake,
+/// and the one that says which key a certificate holds.
+fn as_the_handshake_reads_it<'a>(
+    der: &'a CertificateDer<'a>,
+) -> Result<rustls::server::ParsedCertificate<'a>> {
+    rustls::server::ParsedCertificate::try_from(der)
+        .map_err(|e| anyhow!("the certificate cannot be used in a handshake: {e}"))
+}
+
+/// Decide whether qsh takes a certificate: exactly one DER certificate, with
+/// an ML-DSA-87 key, that the handshake's parser reads as well.
+///
+/// Prefix parsers are unsafe at a trust boundary: accepting a valid prefix
+/// while later publishing the entire input would preserve bytes that were
+/// never validated.
+///
+/// Two parsers read a certificate, this one (x509-parser) and the
+/// handshake's, and that one is the stricter: an unknown critical extension
+/// is enough for it to refuse. Every certificate qsh takes passes through
+/// here, so asking both here is what keeps a file from being a certificate
+/// to one part of qsh and none to the next. The authorization store once
+/// loaded such a file and then failed as a whole on its fingerprint.
 fn parse_exact_certificate(der: &[u8]) -> Result<X509Certificate<'_>> {
     let (trailing, cert) =
         X509Certificate::from_der(der).map_err(|e| anyhow!("malformed certificate: {e}"))?;
@@ -107,6 +125,7 @@ fn parse_exact_certificate(der: &[u8]) -> Result<X509Certificate<'_>> {
     if !holds_ml_dsa_87(&cert) {
         bail!("the certificate's key is not ML-DSA-87; qsh accepts no other key type");
     }
+    as_the_handshake_reads_it(&CertificateDer::from(der))?;
     Ok(cert)
 }
 
@@ -280,6 +299,23 @@ fn generate_within(
         .self_signed(key)
         .context("self-signing the certificate")?;
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// A certificate that x509-parser reads and the handshake's parser refuses:
+/// it carries a critical extension neither knows. Valid X.509, and nothing
+/// qsh writes itself: a file someone copied into place by hand.
+///
+/// # Errors
+/// Fails if key generation or self-signing fails.
+#[cfg(test)]
+pub(crate) fn generate_certificate_only_one_parser_reads() -> Result<String> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
+    let mut params = rcgen::CertificateParams::new(vec!["qsh-test".to_owned()])?;
+    let mut extension =
+        rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 55555, 1], vec![0x05, 0x00]);
+    extension.set_criticality(true);
+    params.custom_extensions.push(extension);
+    Ok(params.self_signed(&key)?.pem())
 }
 
 /// Build an identity whose validity window is entirely in the past or the
@@ -842,6 +878,37 @@ mod tests {
         assert!(write_certificate(&destination, &tainted).is_err());
         assert!(!destination.exists());
         assert!(check_validity(&tainted, UnixTime::now()).is_err());
+    }
+
+    /// The two parsers must not disagree about what a certificate is: what
+    /// one took and the other refused stopped every reload of the
+    /// authorization store (security review 2026-12-03, B1).
+    #[test]
+    fn a_certificate_the_handshake_cannot_read_is_refused_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("submitted.crt");
+        let destination = dir.path().join("authorized.crt");
+        let pem = generate_certificate_only_one_parser_reads().unwrap();
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+        // The premise: valid to one parser, with the right key, and not to
+        // the other.
+        let (rest, parsed) = X509Certificate::from_der(&der).unwrap();
+        assert!(rest.is_empty() && holds_ml_dsa_87(&parsed));
+        assert!(Fingerprint::of_cert(&der).is_err());
+
+        write_public(&source, &pem).unwrap();
+        let refused = load_cert(&source).unwrap_err();
+        let reason = format!("{refused:#}");
+        assert!(
+            reason.contains(source.to_str().unwrap())
+                && reason.contains("cannot be used in a handshake")
+                && reason.contains("UnsupportedCriticalExtension"),
+            "{reason}"
+        );
+        assert!(cert_from_pem(&pem).is_err());
+        assert!(write_certificate(&destination, &der).is_err());
+        assert!(!destination.exists());
+        assert!(check_validity(&der, UnixTime::now()).is_err());
     }
 
     #[test]

@@ -286,9 +286,10 @@ against, the boundaries it promises, and the trade-offs already decided.
   A bare name is resolved through the server's own fixed
   `PATH`; to allow a program elsewhere, authorize its absolute path.
 * A session is torn down with its connection. A client ended by a signal
-  once the session has started closes the connection on its way out. If the
-  client is killed outright (`SIGKILL`), crashes, or loses the network, the
-  server notices when the QUIC idle timeout expires (60s by default, with 15-second keep-alives).
+  closes the connection on its way out, from its request for the session on.
+  If the client is killed outright (`SIGKILL`), crashes, or loses the
+  network, the server notices when the QUIC idle timeout expires (60s by
+  default, with 15-second keep-alives).
   Either way it signals the session's process group `SIGHUP`, then `SIGTERM`,
   then `SIGKILL`. That watch stays up for the whole session, including while
   the last of the output is still draining, so a descendant that outlives the
@@ -328,10 +329,12 @@ against, the boundaries it promises, and the trade-offs already decided.
   cleanup cannot run; the supplied systemd unit's `KillMode=control-group`
   supplies the crash boundary.
 * Work is bounded before anyone has authenticated: peers must complete a QUIC
-  retry to prove their address, a handshake has 5 seconds to finish, and a
-  session stream has 10 seconds to say what it wants. Handshakes in flight
-  (32) are budgeted separately from established connections (256), so
-  half-open attempts cannot eat the budget that established sessions run on.
+  retry to prove their address, on every connection (the server issues no
+  tokens that would let a later one skip it), a handshake has 5 seconds to
+  finish, and a session stream has 10 seconds to say what it wants.
+  Handshakes in flight (32) are budgeted separately from established
+  connections (256), so half-open attempts cannot eat the budget that
+  established sessions run on.
   Within the handshake budget, no single source address may hold more than 4
   slots at once, which is what keeps one address from filling the pool and
   locking out everyone else — separate budgets alone would not do that.
@@ -396,7 +399,10 @@ against, the boundaries it promises, and the trade-offs already decided.
   are no keyrings to share: a kernel built without them, or a container whose
   seccomp profile blocks `keyctl` (Docker's default).
   The home directory is entered after the drop, as the account: a home it may
-  not enter refuses the session.
+  not enter refuses the session. One that is not there starts the session in
+  `/`, with `HOME` still naming it, as sshd does. The daemon itself never
+  looks at the path: asked as root, whether it exists is more than the
+  account may know.
   The supplementary groups are resolved *before* the fork: looking them up
   afterwards would mean calling NSS in a forked child, which is not
   async-signal-safe and deadlocks under LDAP or SSSD.
@@ -438,6 +444,19 @@ root can bind it. On a port from 1024 up, any local user can take the
 server's place whenever the daemon is down: a client that has pinned the host
 key refuses the impostor, a client connecting for the first time cannot tell.
 
+Where "only root" starts is a kernel setting,
+`net.ipv4.ip_unprivileged_port_start`: 1024 unless changed. Docker changes it
+to 0 in every container that has its own network namespace, which is the
+default, so there any account in the container can bind 303 as well. Give the
+container the usual value back:
+
+```
+docker run --sysctl net.ipv4.ip_unprivileged_port_start=1024 …
+```
+
+`qsh-server serve` warns at start when its port is one that any local account
+can bind, whichever of the two is the reason.
+
 An absent default configuration file uses the built-in defaults. An explicitly
 selected `qsh-server serve --config FILE` must exist and be readable and valid;
 otherwise startup fails.
@@ -469,6 +488,12 @@ its key.
 `authorize` publishes only the parsed certificate it fingerprinted; embedded
 private keys, unrelated text, and later changes to the submitted path are not
 copied into the authorization store.
+
+An entry the server cannot use is named in a warning and skipped, and the
+others are not affected: a certificate copied in by hand that is damaged,
+holds another kind of key, or is one the handshake would refuse, or a policy
+that cannot be read. `authorize` refuses such a certificate in the first
+place.
 
 Two authorization names may not hold the same public key. If concurrent or
 interrupted administration leaves duplicate fingerprints on disk, the server
@@ -588,16 +613,20 @@ expect from a remote shell. As from a shell, a remote program that does not
 exist gives `127`, and one that cannot be executed, or that the key may not
 run, gives `126`.
 
-When a signal ends qsh once the session has started, qsh restores the
-terminal and closes the connection first, so the server ends the remote
-command at once, and it exits with `128+n`. Without a terminal, INT and TERM
-(Ctrl-C, or a supervisor stopping qsh) go to the remote command instead, and
-its status becomes qsh's. A second INT or TERM before the command has ended
-ends qsh, so pressing Ctrl-C again gets you out even when the network has
-gone. The same signal again within 0.2 s counts as the first: `timeout` sends
-its signal to qsh and to qsh's process group. Without a terminal, any other
-signal that was ignored when qsh started stays ignored: `nohup qsh host cmd`
-survives a hangup.
+qsh catches signals from the moment it asks the server for the session,
+because from then on the remote command may be running. When a signal ends
+qsh, qsh restores the terminal and closes the connection first, so the server
+ends the remote command at once, and it exits with `128+n`. Without a
+terminal, INT and TERM (Ctrl-C, or a supervisor stopping qsh) go to the
+remote command instead, and its status becomes qsh's. One that arrives before
+the server has answered goes to the command as soon as it has started. A
+second INT or TERM before the command has ended ends qsh, so pressing Ctrl-C
+again gets you out even when the network has gone. The same signal again
+within 0.2 s counts as the first: `timeout` sends its signal to qsh and to
+qsh's process group. Without a terminal, any other signal that was ignored
+when qsh started stays ignored: `nohup qsh host cmd` survives a hangup.
+While qsh is still connecting, nothing runs for it yet, and a signal ends it
+as it ends any program.
 
 ## Running under systemd
 

@@ -96,11 +96,17 @@ impl Spawned {
     }
 }
 
+/// The home directory as the account's passwd entry names it.
+///
+/// Whether it is there is not looked at here, in the daemon: asked as root,
+/// the answer says whether a directory exists in places the account cannot
+/// see, to an account that controls where its home path leads. The session
+/// finds out when it enters it, as the account ([`ChildExec::try_run`]).
 fn home_of(user: &User) -> PathBuf {
-    if user.dir.is_dir() {
-        user.dir.clone()
-    } else {
+    if user.dir.as_os_str().is_empty() {
         PathBuf::from("/")
+    } else {
+        user.dir.clone()
     }
 }
 
@@ -156,9 +162,6 @@ pub(crate) struct PreparedIdentity {
     groups: Vec<libc::gid_t>,
     /// Group for the session's terminal: `tty` where the system has one.
     terminal_group: Option<Gid>,
-    /// Checked here because the account's home can sit on a slow filesystem,
-    /// and the fork runs on an async worker.
-    home: PathBuf,
 }
 
 /// Resolve the target's supplementary groups before spawning a child.
@@ -191,7 +194,6 @@ pub(crate) fn prepare_identity(user: &User) -> Result<PreparedIdentity> {
         switch,
         groups,
         terminal_group,
-        home: home_of(user),
     })
 }
 
@@ -229,11 +231,11 @@ pub(crate) fn spawn_prepared(
         switch,
         groups,
         terminal_group,
-        home,
     } = identity;
     let cgroup_procs = cgroup.map(SessionCgroup::attach_fd).transpose()?;
 
     let shell = shell_of(user);
+    let home = home_of(user);
 
     let (mut cmd, arg0) =
         if let Some((program, args)) = req.command.as_deref().and_then(<[String]>::split_first) {
@@ -463,10 +465,20 @@ impl ChildExec {
         }
         drop_privileges(self.switch, &self.groups, self.uid, self.gid)?;
         // After the drop: the walk to the home directory must be checked
-        // against the account's rights, not the daemon's.
+        // against the account's rights, not the daemon's, and so must the
+        // question whether it is there at all. A home that is not starts the
+        // session in `/`, as sshd does; one the account may not enter refuses
+        // it.
         // SAFETY: an async-signal-safe syscall on a NUL-terminated path.
         if unsafe { libc::chdir(self.program.home.as_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+                return Err(error);
+            }
+            // SAFETY: the same, on a literal.
+            if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
         // After the drop, so the new keyring belongs to the session's account.
         join_new_session_keyring()?;
@@ -1184,6 +1196,75 @@ mod tests {
         stdout.read_to_string(&mut out).await.unwrap();
         assert!(sp.child.wait().await.unwrap().success());
         assert_eq!(Path::new(out.trim_end()), home.canonicalize().unwrap());
+    }
+
+    /// The daemon asked, as root, whether the home was a directory, and the
+    /// session showed the answer: refused where there was one the account
+    /// may not enter, started in `/` where there was none. An account that
+    /// controls where its home path leads could so learn whether a directory
+    /// exists in places it cannot see (security review 2026-12-03, S5; threat
+    /// model, actor 3: "with no daemon privileges"). Needs root: `just
+    /// test-root` runs it.
+    #[tokio::test]
+    async fn a_home_is_not_looked_for_with_the_daemons_rights() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(private.join("directory")).unwrap();
+        std::fs::write(private.join("file"), b"").unwrap();
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(dir.path(), 0o755);
+        set_mode(&private.join("directory"), 0o755);
+        // Only root may pass `private`: what is in it is not the account's
+        // to know, so the three cases must look the same.
+        set_mode(&private, 0o700);
+        let mut user = resolve_user("nobody").unwrap();
+        for name in ["directory", "file", "missing"] {
+            user.dir = private.join(name);
+            let Err(error) = spawn(&user, &request(&["pwd"], false)) else {
+                panic!("`{name}`: the session started, so the account can tell it from a directory")
+            };
+            let denied = error
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+            assert!(denied, "`{name}`: {error:#}");
+        }
+    }
+
+    /// Where the account itself can see that its home is not there, the
+    /// session starts in `/`, as sshd's does, and `HOME` still names the
+    /// passwd directory: accounts such as `nobody` keep working.
+    #[tokio::test]
+    async fn a_missing_home_starts_the_session_in_the_root_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        let mut user = current_user().unwrap();
+        for (home, named) in [
+            (dir.path().join("missing"), dir.path().join("missing")),
+            (file.clone(), file.clone()),
+            (file.join("below"), file.join("below")),
+            // No home in the passwd entry at all.
+            (PathBuf::new(), PathBuf::from("/")),
+        ] {
+            user.dir.clone_from(&home);
+            let mut sp = spawn(&user, &request(&["sh", "-c", "pwd; printenv HOME"], false))
+                .unwrap_or_else(|error| panic!("{}: {error:#}", home.display()));
+            let ChildIo::Pipes { stdout, .. } = &mut sp.io else {
+                panic!("expected pipes");
+            };
+            let mut out = String::new();
+            stdout.read_to_string(&mut out).await.unwrap();
+            assert!(sp.child.wait().await.unwrap().success());
+            assert_eq!(out, format!("/\n{}\n", named.display()));
+        }
     }
 
     #[tokio::test]
