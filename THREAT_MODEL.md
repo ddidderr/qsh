@@ -45,7 +45,7 @@ Boundaries:
   and later breaks either elliptic curves (classically or with a quantum
   computer) or ML-KEM, but not both: key exchange is SecP384r1MLKEM1024,
   which combines ML-KEM-1024 with ECDH on P-384. Identities are ML-DSA-87
-  alone, and no other algorithm can be offered or configured.
+  alone, and no other algorithm is accepted or can be configured.
 - Certificates outside their validity window are refused in both directions.
 - Before the server has proven its pinned key, they cannot drive the user's
   terminal. QUIC protects its first packets with keys anyone on the path can
