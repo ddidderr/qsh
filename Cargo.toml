@@ -62,9 +62,10 @@ quinn = { version = "0.11", default-features = false, features = [
 # ML-DSA key generation sits behind rcgen's `aws_lc_rs_unstable` feature: it
 # tracks aws-lc-rs's ML-DSA API, which aws-lc-rs still marks unstable.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs_unstable"] }
-# rustls ships ML-KEM and ML-DSA only in its aws-lc-rs provider. qsh builds its
-# own provider from it (crypto.rs) that offers nothing else.
-rustls = { version = "0.23.44", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+# rustls ships ML-KEM and ML-DSA only in its aws-lc-rs provider, and the
+# SecP384r1MLKEM1024 key exchange since 0.23.49. qsh builds its own provider
+# from it (crypto.rs) that offers nothing else.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

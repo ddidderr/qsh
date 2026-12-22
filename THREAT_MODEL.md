@@ -42,9 +42,10 @@ Boundaries:
   different key under that pin. Mismatches fail hard.
 - Session contents stay confidential and integrity-protected (TLS 1.3 only,
   mutual authentication), also against an attacker who records traffic now
-  and later breaks elliptic curves, classically or with a quantum computer:
-  key exchange is ML-KEM-1024 alone, identities are ML-DSA-87 alone, and no
-  other algorithm can be offered or configured.
+  and later breaks either elliptic curves (classically or with a quantum
+  computer) or ML-KEM, but not both: key exchange is SecP384r1MLKEM1024,
+  which combines ML-KEM-1024 with ECDH on P-384. Identities are ML-DSA-87
+  alone, and no other algorithm is accepted or can be configured.
 - Certificates outside their validity window are refused in both directions.
 - Before the server has proven its pinned key, they cannot drive the user's
   terminal. QUIC protects its first packets with keys anyone on the path can
@@ -152,8 +153,8 @@ Boundaries: they cannot read the client's private key, alter its
   stderr/journald must never block serving, but lines may be lost, and the
   loss is counted where possible.
 - **Kernel, libc, NSS, and dependency correctness** (rustls, quinn,
-  aws-lc-rs), beyond using their APIs as documented, and the soundness of
-  ML-KEM and ML-DSA themselves. Hardware, timing, and other side
+  aws-lc-rs), beyond using their APIs as documented, the soundness of ML-DSA,
+  and P-384 and ML-KEM both being broken. Hardware, timing, and other side
   channels.
 
 ## Decided trade-offs

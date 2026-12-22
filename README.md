@@ -213,19 +213,28 @@ Every connection uses one fixed set of algorithms, and nothing is negotiable:
 
 | Job | Algorithm |
 |---|---|
-| Key exchange | ML-KEM-1024 |
+| Key exchange | SecP384r1MLKEM1024: ML-KEM-1024 and ECDH on P-384 combined (RFC 10024) |
 | Signatures, both identities | ML-DSA-87 |
 | Encryption | AES-256-GCM (TLS 1.3, SHA-384) |
 | Fingerprints | SHA-256 |
 
-ML-KEM-1024 and ML-DSA-87 are post-quantum, and the CNSA 2.0 parameter sets.
-No elliptic curve is used: NSA's advisory of December 2026 flags every curve
-but P-384 and P-521, and EdDSA, which rules out X25519, P-256 and Ed25519, and
-a hybrid such as X25519MLKEM768 adds nothing once its curve half is in doubt. A peer that
-offers anything else fails the handshake, and a certificate or key of any
-other type is refused when it is loaded. QUIC's Initial packets use
-AES-128-GCM under keys anyone can derive from the packet (RFC 9001); they hide
-nothing and carry no secret, so that is not an exception.
+The key exchange is a hybrid: a session stays secret as long as either half
+holds. ML-KEM-1024 protects traffic recorded today from a future quantum
+computer. ML-KEM is also young, and P-384 is there in case a flaw is found in
+it; that protection lasts only until P-384 itself can be broken. P-384 is one
+of the two curves NSA's advisory of December 2026 does not flag, unlike X25519
+and P-256. CNSA 2.0 has the same ML-KEM-1024 and ML-DSA-87, but asks for
+ML-KEM-1024 alone, so qsh does not follow that profile.
+
+Signatures are ML-DSA-87 alone. A forged signature only helps during a
+handshake, so a later break of ML-DSA does not expose past sessions.
+
+A peer that offers anything else, including either half of the key exchange
+alone, fails the handshake, and a certificate or key of any other type is
+refused when it is loaded. QUIC's Initial packets use AES-128-GCM under keys
+anyone can derive from the packet (RFC 9001); they hide nothing and carry no
+secret. The TLS library needs AES-128-GCM listed for them, so it appears in
+the handshake's offer, but both ends refuse a connection that settles on it.
 
 [`THREAT_MODEL.md`](THREAT_MODEL.md) lists the attackers qsh defends
 against, the boundaries it promises, and the trade-offs already decided.

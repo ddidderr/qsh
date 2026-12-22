@@ -10,17 +10,19 @@
 //! Both directions additionally enforce the certificate's validity window, so
 //! an expired certificate stops working on its own.
 //!
-//! Every connection uses exactly one algorithm per job, all post-quantum or
-//! symmetric, and there is no setting that offers anything else:
+//! Every connection uses exactly one algorithm per job, and there is no
+//! setting that offers anything else:
 //!
-//! * key exchange: ML-KEM-1024,
+//! * key exchange: `SecP384r1MLKEM1024` (RFC 10024), a hybrid of ML-KEM-1024
+//!   and ECDH on P-384,
 //! * signatures (both identities): ML-DSA-87,
 //! * record protection: AES-256-GCM with SHA-384.
 //!
-//! The elliptic curves TLS would otherwise offer (X25519, P-256, Ed25519) are
-//! ones NSA's December 2026 advisory flags, and a hybrid such as
-//! X25519MLKEM768 is only as strong as its ML-KEM half once the curve half is
-//! in doubt. qsh uses the CNSA 2.0 parameter sets instead, alone.
+//! The hybrid keeps recorded traffic secret as long as either half holds:
+//! ML-KEM-1024 against a quantum computer, P-384 against a flaw in ML-KEM,
+//! which is young. Neither half is ever offered alone. Signatures need no
+//! such second half: a forgery has to happen during the handshake, so a later
+//! break of ML-DSA does not reach back to past sessions.
 
 use std::fmt::Debug;
 use std::fs;
@@ -176,54 +178,54 @@ static SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorith
     mapping: &[(SIGNATURE_SCHEME, &[webpki::aws_lc_rs::ML_DSA_87])],
 };
 
-/// The TLS provider both ends use: one key exchange, one cipher suite, one
-/// signature algorithm. Anything a peer offers outside it fails the handshake.
+/// The TLS provider both ends use: one key exchange, one signature algorithm,
+/// and AES-256-GCM. Anything a peer offers outside it fails the handshake.
+///
+/// AES-128-GCM is listed for QUIC's Initial packets only. Those are protected
+/// under keys derived from the connection ID the client sends in clear
+/// (RFC 9001, section 5.2): that layer hides nothing and is not negotiable,
+/// and rustls refuses to carry QUIC when the suite is missing here. Listing it
+/// also puts it in the TLS offer, so [`verify_signature`] refuses a handshake
+/// that settled on it.
 #[must_use]
 pub fn provider() -> CryptoProvider {
     let aws = rustls::crypto::aws_lc_rs::default_provider();
     CryptoProvider {
-        cipher_suites: vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
-        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
+        cipher_suites: vec![
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        ],
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024],
         signature_verification_algorithms: SIGNATURE_ALGORITHMS,
         secure_random: aws.secure_random,
         key_provider: &MlDsa87Only,
     }
 }
 
-/// QUIC protects its Initial packets with AES-128-GCM under keys derived from
-/// the connection ID the client sends in clear (RFC 9001, section 5.2): that
-/// layer hides nothing from an observer and is not negotiable. The suite is
-/// named here because the provider above deliberately does not offer it for
-/// the connection itself.
+/// Wrap a server TLS configuration for QUIC.
 ///
-/// # Errors
-/// Fails only if aws-lc-rs stops providing the suite.
-fn quic_initial_suite() -> Result<rustls::quic::Suite> {
-    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .and_then(rustls::Tls13CipherSuite::quic_suite)
-        .ok_or_else(|| anyhow!("the QUIC Initial cipher suite is unavailable"))
-}
-
-/// Wrap a server TLS configuration for QUIC, with the Initial suite above.
+/// The server's own order of cipher suites decides, so that a client which
+/// lists AES-128-GCM first but has AES-256-GCM too gets the latter, rather
+/// than a refusal from [`verify_signature`].
 ///
 /// # Errors
 /// Fails if the configuration cannot carry QUIC.
 pub fn quic_server_config(
-    tls: rustls::ServerConfig,
+    mut tls: rustls::ServerConfig,
 ) -> Result<quinn::crypto::rustls::QuicServerConfig> {
-    quinn::crypto::rustls::QuicServerConfig::with_initial(Arc::new(tls), quic_initial_suite()?)
+    tls.ignore_client_order = true;
+    tls.try_into()
         .context("building the QUIC crypto configuration")
 }
 
-/// Wrap a client TLS configuration for QUIC, with the Initial suite above.
+/// Wrap a client TLS configuration for QUIC.
 ///
 /// # Errors
 /// Fails if the configuration cannot carry QUIC.
 pub fn quic_client_config(
     tls: rustls::ClientConfig,
 ) -> Result<quinn::crypto::rustls::QuicClientConfig> {
-    quinn::crypto::rustls::QuicClientConfig::with_initial(Arc::new(tls), quic_initial_suite()?)
+    tls.try_into()
         .context("building the QUIC crypto configuration")
 }
 
@@ -542,15 +544,33 @@ pub fn supported_schemes() -> Vec<SignatureScheme> {
     SIGNATURE_ALGORITHMS.supported_schemes()
 }
 
-/// Check a TLS 1.3 handshake signature, accepting ML-DSA-87 only.
+/// The length of what a TLS 1.3 handshake signature covers (RFC 8446, section
+/// 4.4.3) when the cipher suite hashes with SHA-384: 64 spaces, a 33-byte
+/// context string, a zero byte, and the hash of the handshake so far.
+const SIGNED_WITH_SHA384: usize = 64 + 33 + 1 + 48;
+
+/// Check a TLS 1.3 handshake signature, accepting ML-DSA-87 only, in a
+/// connection encrypted with AES-256-GCM only.
+///
+/// rustls does not tell a verifier the cipher suite, but the signed message
+/// ends in a hash made with the suite's own hash function. Of the two suites
+/// the provider lists, AES-256-GCM hashes with SHA-384 and AES-128-GCM with
+/// SHA-256, so the length tells them apart. Both ends always verify a
+/// signature of the other, so either one alone stops AES-128-GCM.
 ///
 /// # Errors
-/// Fails if the scheme is not ML-DSA-87 or the signature does not verify.
+/// Fails if the connection is not AES-256-GCM, the scheme is not ML-DSA-87 or
+/// the signature does not verify.
 pub fn verify_signature(
     message: &[u8],
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,
 ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+    if message.len() != SIGNED_WITH_SHA384 {
+        return Err(TlsError::General(
+            "the connection is not encrypted with AES-256-GCM".into(),
+        ));
+    }
     rustls::crypto::verify_tls13_signature(message, cert, dss, &SIGNATURE_ALGORITHMS)
 }
 
@@ -925,16 +945,24 @@ mod tests {
 
     /// One algorithm per job, and nothing else to negotiate.
     #[test]
-    fn the_provider_offers_only_post_quantum_and_aes_256() {
+    fn the_provider_offers_one_algorithm_per_job() {
         let provider = provider();
         let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
-        assert_eq!(groups, [rustls::NamedGroup::MLKEM1024]);
+        assert_eq!(groups, [rustls::NamedGroup::secp384r1MLKEM1024]);
         let suites: Vec<_> = provider
             .cipher_suites
             .iter()
             .map(rustls::SupportedCipherSuite::suite)
             .collect();
-        assert_eq!(suites, [rustls::CipherSuite::TLS13_AES_256_GCM_SHA384]);
+        // AES-128-GCM is there for QUIC's Initial packets; the test
+        // `a_connection_with_aes_128_is_refused` shows no connection uses it.
+        assert_eq!(
+            suites,
+            [
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+            ]
+        );
         assert_eq!(supported_schemes(), [SignatureScheme::ML_DSA_87]);
         assert_eq!(
             provider.signature_verification_algorithms.all.len(),
@@ -1069,35 +1097,127 @@ mod tests {
         s.unwrap();
     }
 
+    /// Every other key exchange rustls has is refused, by both ends. That
+    /// includes each half of the hybrid alone: P-384 and ML-KEM-1024.
     #[tokio::test]
-    async fn a_peer_without_ml_kem_1024_cannot_connect() {
+    async fn a_peer_with_another_key_exchange_cannot_connect() {
+        use rustls::NamedGroup;
+
         let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
-        // Stock rustls offers X25519MLKEM768, X25519, P-256 and P-384.
-        let mut classical = stock_provider();
-        classical
-            .kx_groups
-            .retain(|group| group.name() != rustls::NamedGroup::MLKEM1024);
-        assert!(!classical.kx_groups.is_empty());
+        let others: Vec<_> = rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+            .iter()
+            .copied()
+            .filter(|group| group.name() != NamedGroup::secp384r1MLKEM1024)
+            .collect();
+        for half in [NamedGroup::secp384r1, NamedGroup::MLKEM1024] {
+            assert!(others.iter().any(|group| group.name() == half), "{half:?}");
+        }
 
-        let (c, s) = handshake(
-            server_config(provider(), &server, &client),
-            client_config(classical.clone(), &client, &server),
-        )
-        .await;
-        assert!(
-            c.is_err() && s.is_err(),
-            "a qsh server accepted {classical:?}"
-        );
+        for group in others {
+            let name = group.name();
+            // Everything else as qsh wants it, so only the group differs.
+            let other = CryptoProvider {
+                kx_groups: vec![group],
+                ..provider()
+            };
+            let (c, s) = handshake(
+                server_config(provider(), &server, &client),
+                client_config(other.clone(), &client, &server),
+            )
+            .await;
+            assert!(c.is_err() && s.is_err(), "a qsh server accepted {name:?}");
 
-        let (c, s) = handshake(
-            server_config(classical, &server, &client),
+            let (c, s) = handshake(
+                server_config(other, &server, &client),
+                client_config(provider(), &client, &server),
+            )
+            .await;
+            assert!(c.is_err() && s.is_err(), "a qsh client accepted {name:?}");
+        }
+    }
+
+    /// AES-128-GCM is in the offer (see [`provider`]), and each end on its own
+    /// refuses a handshake that settles on it.
+    #[tokio::test]
+    async fn a_connection_with_aes_128_is_refused() {
+        let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
+        // Everything else as qsh wants it, so only the cipher suite differs.
+        let mut aes_128 = provider();
+        aes_128
+            .cipher_suites
+            .retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        assert_eq!(aes_128.cipher_suites.len(), 1);
+
+        // The peers' verifiers accept anything, so the refusal is qsh's.
+        let mut lax_client = client_config(aes_128.clone(), &client, &server);
+        lax_client
+            .dangerous()
+            .set_certificate_verifier(Arc::new(AcceptsAnything));
+        let (_, s) = handshake(server_config(provider(), &server, &client), lax_client).await;
+        let refused = format!("{:?}", s.expect_err("a qsh server accepted AES-128"));
+        assert!(refused.contains("AES-256-GCM"), "{refused}");
+
+        let (c, _) = handshake(
+            server_config(aes_128, &server, &client),
             client_config(provider(), &client, &server),
         )
         .await;
-        assert!(
-            c.is_err() && s.is_err(),
-            "a qsh client accepted a classical server"
-        );
+        let refused = format!("{:?}", c.expect_err("a qsh client accepted AES-128"));
+        assert!(refused.contains("AES-256-GCM"), "{refused}");
+    }
+
+    /// Connecting at all proves AES-256-GCM: both ends refuse anything else.
+    #[tokio::test]
+    async fn a_client_that_lists_aes_128_first_gets_aes_256() {
+        let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
+        let mut reversed = provider();
+        reversed.cipher_suites.reverse();
+        let (c, s) = handshake(
+            server_config(provider(), &server, &client),
+            client_config(reversed, &client, &server),
+        )
+        .await;
+        c.unwrap();
+        s.unwrap();
+    }
+
+    /// A client that checks nothing about its server.
+    #[derive(Debug)]
+    struct AcceptsAnything;
+
+    impl ServerCertVerifier for AcceptsAnything {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, TlsError> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            supported_schemes()
+        }
     }
 
     #[tokio::test]
