@@ -204,11 +204,16 @@ pub fn provider() -> CryptoProvider {
 
 /// Wrap a server TLS configuration for QUIC.
 ///
+/// The server's own order of cipher suites decides, so that a client which
+/// lists AES-128-GCM first but has AES-256-GCM too gets the latter, rather
+/// than a refusal from [`verify_signature`].
+///
 /// # Errors
 /// Fails if the configuration cannot carry QUIC.
 pub fn quic_server_config(
-    tls: rustls::ServerConfig,
+    mut tls: rustls::ServerConfig,
 ) -> Result<quinn::crypto::rustls::QuicServerConfig> {
+    tls.ignore_client_order = true;
     tls.try_into()
         .context("building the QUIC crypto configuration")
 }
@@ -1159,6 +1164,21 @@ mod tests {
         .await;
         let refused = format!("{:?}", c.expect_err("a qsh client accepted AES-128"));
         assert!(refused.contains("AES-256-GCM"), "{refused}");
+    }
+
+    /// Connecting at all proves AES-256-GCM: both ends refuse anything else.
+    #[tokio::test]
+    async fn a_client_that_lists_aes_128_first_gets_aes_256() {
+        let (server, client) = (ml_dsa_identity(), ml_dsa_identity());
+        let mut reversed = provider();
+        reversed.cipher_suites.reverse();
+        let (c, s) = handshake(
+            server_config(provider(), &server, &client),
+            client_config(reversed, &client, &server),
+        )
+        .await;
+        c.unwrap();
+        s.unwrap();
     }
 
     /// A client that checks nothing about its server.
